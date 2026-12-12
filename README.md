@@ -94,10 +94,10 @@ Give your AI agents access to LinkedIn through your own browser session. Read pr
 | `get_easy_apply_form` | Read an Easy Apply form's fields, options and prefilled values. Never submits. |
 | `submit_easy_apply` | Answer an Easy Apply form by label and send it. Every run saves the answers. |
 | `get_feed` | Read recent posts from your home feed, with links to the original posts. |
-| `get_saved_posts` | Read your saved (bookmarked) posts, optionally stopping at already-processed ones. |
-| `get_posts_engagement` | List who reacted to, commented on and reposted a profile's posts, selected by permalink, latest N or date range (name, profile URL, headline or comment text). |
+| `get_saved_posts` | Read your saved posts, optionally stopping at already-processed ones. |
+| `get_posts_engagement` | List who reacted to, commented on or reposted a profile's posts. |
 | `search_posts` | Search posts by keyword, optionally filtered by recency or content type. |
-| `get_post_analytics` | Read the analytics summary of one of your own posts: impressions, reach, engagement, and top audience entry per demographic category. |
+| `get_post_analytics` | Read impressions, reach, engagement and audience of one of your posts. |
 | `get_session_status` | Check your saved login and browser state without opening a browser. |
 | `close_session` | Close the shared browser session without deleting your saved login. |
 | `open_login` | Docker: show the LinkedIn sign-in inside the chat, in clients that show MCP Apps. |
