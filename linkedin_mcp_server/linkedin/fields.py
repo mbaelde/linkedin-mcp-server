@@ -15,6 +15,7 @@ PERSON_SECTIONS: dict[str, tuple[str, bool]] = {
     "education": ("/details/education/", False),
     "interests": ("/details/interests/", False),
     "honors": ("/details/honors/", False),
+    "volunteering": ("/details/volunteering-experiences/", False),
     "languages": ("/details/languages/", False),
     "certifications": ("/details/certifications/", False),
     "skills": ("/details/skills/", False),
@@ -38,18 +39,24 @@ class _SectionSpec:
 
 
 _PERSON_SECTION_MODES = {
+    # The main page loads its cards (About, Activity, ...) after first paint.
+    "main_profile": CaptureMode.SETTLE,
     "experience": CaptureMode.DETAILS,
     "education": CaptureMode.DETAILS,
     "interests": CaptureMode.DETAILS,
     "honors": CaptureMode.DETAILS,
+    "volunteering": CaptureMode.DETAILS,
     "languages": CaptureMode.DETAILS,
     "certifications": CaptureMode.DETAILS,
-    "skills": CaptureMode.DETAILS,
+    # The skills list loads only on a real wheel event (issue #590).
+    "skills": CaptureMode.DETAILS | CaptureMode.WHEEL_LOAD,
     "projects": CaptureMode.DETAILS,
     "contact_info": CaptureMode.OVERLAY,
-    "posts": CaptureMode.ACTIVITY,
+    # Posts pages render no permalink anchor per post; the permalinks come
+    # from the payload responses, as on the content-search tab (issue #788).
+    "posts": CaptureMode.ACTIVITY | CaptureMode.POST_PERMALINKS,
 }
-_COMPANY_SECTION_MODES = {"posts": CaptureMode.ACTIVITY}
+_COMPANY_SECTION_MODES = {"posts": CaptureMode.ACTIVITY | CaptureMode.POST_PERMALINKS}
 
 
 def _person_section_specs(
@@ -73,6 +80,7 @@ def _person_section_specs(
 
 def _company_section_specs(
     sections: dict[str, tuple[str, bool]] = COMPANY_SECTIONS,
+    max_scrolls: int | None = None,
 ) -> tuple[_SectionSpec, ...]:
     return tuple(
         _SectionSpec(
@@ -81,7 +89,8 @@ def _company_section_specs(
             CapturePlan(
                 CaptureMode.OVERLAY
                 if is_overlay
-                else _COMPANY_SECTION_MODES.get(name, CaptureMode.STANDARD)
+                else _COMPANY_SECTION_MODES.get(name, CaptureMode.STANDARD),
+                max_scrolls,
             ),
         )
         for name, (suffix, is_overlay) in sections.items()

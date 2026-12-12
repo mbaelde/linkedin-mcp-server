@@ -26,6 +26,8 @@ from linkedin_mcp_server.linkedin.content import PageContentReader
 from linkedin_mcp_server.linkedin.contracts import (
     RATE_LIMITED_SECTION_TEXT,
     ExtractedSection,
+    list_incomplete_section_error,
+    unsettled_page_section_error,
 )
 from linkedin_mcp_server.linkedin.link_metadata import Reference
 from linkedin_mcp_server.linkedin.navigation import PageNavigator
@@ -230,6 +232,53 @@ class TestReadPersonUrls:
             result["section_errors"]["posts"]["issue_template_path"] == "/tmp/issue.md"
         )
 
+    async def test_read_person_keeps_text_and_error_of_a_partial_list(self, mock_page):
+        """A list cut off while loading returns its text and a warning (#590)."""
+        reader = _reader(mock_page)
+        warning = list_incomplete_section_error("Cut off.")
+        with (
+            patch.object(
+                reader._capture,
+                "capture",
+                new_callable=AsyncMock,
+                side_effect=[
+                    extracted("profile text"),
+                    extracted("Skills\nPython", error=warning),
+                ],
+            ),
+            patch(
+                "linkedin_mcp_server.linkedin.session.asyncio.sleep",
+                new_callable=AsyncMock,
+            ),
+        ):
+            result = await reader.read_person("testuser", {"skills"})
+
+        assert result["sections"]["skills"] == "Skills\nPython"
+        assert result["section_errors"] == {"skills": warning}
+
+    async def test_read_person_keeps_text_and_error_of_a_page_still_loading(
+        self, mock_page
+    ):
+        """A main page cut off while loading returns its text and a warning (#1563)."""
+        reader = _reader(mock_page)
+        warning = unsettled_page_section_error(15.0)
+        with (
+            patch.object(
+                reader._capture,
+                "capture",
+                new_callable=AsyncMock,
+                side_effect=[extracted("profile text", error=warning)],
+            ),
+            patch(
+                "linkedin_mcp_server.linkedin.session.asyncio.sleep",
+                new_callable=AsyncMock,
+            ),
+        ):
+            result = await reader.read_person("testuser", set())
+
+        assert result["sections"]["main_profile"] == "profile text"
+        assert result["section_errors"] == {"main_profile": warning}
+
     async def test_experience_education_visits_correct_urls(self, mock_page):
         reader = _reader(mock_page)
         with (
@@ -269,6 +318,7 @@ class TestReadPersonUrls:
             "education",
             "interests",
             "honors",
+            "volunteering",
             "languages",
             "certifications",
             "skills",
@@ -299,13 +349,19 @@ class TestReadPersonUrls:
         page_urls = [call.args[0] for call in mock_extract.call_args_list]
         overlay_urls = [call.args[0] for call in mock_overlay.call_args_list]
         all_urls = page_urls + overlay_urls
-        # 10 full-page sections + 1 overlay (contact_info)
-        assert len(page_urls) == 10
+        # 11 full-page sections + 1 overlay (contact_info)
+        assert len(page_urls) == 11
         assert len(overlay_urls) == 1
         assert [
             capture_call.kwargs["plan"].mode
             for capture_call in mock_extract.call_args_list
-        ] == [CaptureMode.STANDARD, *([CaptureMode.DETAILS] * 8), CaptureMode.ACTIVITY]
+        ] == [
+            CaptureMode.SETTLE,  # main page waits for its lazy cards (#1563)
+            *([CaptureMode.DETAILS] * 7),
+            CaptureMode.DETAILS | CaptureMode.WHEEL_LOAD,  # skills, issue #590
+            CaptureMode.DETAILS,
+            CaptureMode.ACTIVITY | CaptureMode.POST_PERMALINKS,
+        ]
         assert mock_overlay.call_args.kwargs["plan"].mode is CaptureMode.OVERLAY
         # Verify each expected suffix was navigated
         assert any(u.endswith("/in/testuser/") for u in all_urls)
@@ -313,6 +369,7 @@ class TestReadPersonUrls:
         assert any("/details/education/" in u for u in all_urls)
         assert any("/details/interests/" in u for u in all_urls)
         assert any("/details/honors/" in u for u in all_urls)
+        assert any("/details/volunteering-experiences/" in u for u in all_urls)
         assert any("/details/languages/" in u for u in all_urls)
         assert any("/details/certifications/" in u for u in all_urls)
         assert any("/details/skills/" in u for u in all_urls)
@@ -372,6 +429,32 @@ class TestReadPersonUrls:
         urls = [call.args[0] for call in mock_extract.call_args_list]
         assert any("/details/certifications/" in url for url in urls)
         assert "certifications" in result["sections"]
+
+    async def test_volunteering_visits_details_page(self, mock_page):
+        reader = _reader(mock_page)
+        with (
+            patch.object(
+                reader._capture,
+                "capture",
+                new_callable=AsyncMock,
+                return_value=extracted("Mentor\nCode for Portugal"),
+            ) as mock_extract,
+            patch.object(
+                reader._capture,
+                "_extract_overlay",
+                new_callable=AsyncMock,
+                return_value=extracted(""),
+            ),
+            patch(
+                "linkedin_mcp_server.linkedin.session.asyncio.sleep",
+                new_callable=AsyncMock,
+            ),
+        ):
+            result = await reader.read_person("test-user", {"volunteering"})
+
+        urls = [call.args[0] for call in mock_extract.call_args_list]
+        assert any("/details/volunteering-experiences/" in url for url in urls)
+        assert "volunteering" in result["sections"]
 
     async def test_skills_visits_details_page(self, mock_page):
         reader = _reader(mock_page)
@@ -450,7 +533,7 @@ class TestReadPersonUrls:
         assert [
             capture_call.kwargs["plan"].mode
             for capture_call in mock_extract.call_args_list
-        ] == [CaptureMode.STANDARD, CaptureMode.DETAILS]
+        ] == [CaptureMode.SETTLE, CaptureMode.DETAILS]
         for capture_call in mock_extract.call_args_list:
             assert capture_call.kwargs["plan"].max_scrolls == 15
 
@@ -502,10 +585,10 @@ class TestReadPersonUrls:
             for url, _section_name, _plan in calls
         ] == [suffix for suffix, _is_overlay in table.values()]
         assert [plan.mode for _url, _section_name, plan in calls] == [
-            CaptureMode.STANDARD,
+            CaptureMode.SETTLE,
             CaptureMode.OVERLAY,
             CaptureMode.DETAILS,
-            CaptureMode.ACTIVITY,
+            CaptureMode.ACTIVITY | CaptureMode.POST_PERMALINKS,
             CaptureMode.STANDARD,
         ]
         assert [plan.max_scrolls for _url, _section_name, plan in calls] == [
@@ -848,6 +931,12 @@ class TestReadPersonSectionOutcomes:
 
 OVERLAY_ROOTS: tuple[str, ...] = ("dialog[open]", ".artdeco-modal__content")
 MAIN_ROOT: tuple[str, ...] = ("main",)
+# The main page's settle wait under the fake browser: no lazy component fetch
+# ever starts, so it polls until _SETTLE_FIRST_FETCH (8 polls, the 8th already
+# quiet), then one more quiet poll: 4.5 s in 0.5 s steps.
+SETTLE_WAIT: list[tuple[str, Any]] = [("delay", 0.5)] * 9
+# Main page already loaded (get_my_profile): no tracker, three quiet seconds.
+SETTLE_WAIT_LOADED: list[tuple[str, Any]] = [("delay", 0.5)] * 6
 NOISE_ONLY = (
     "More profiles for you\n\n"
     "You've approached your profile search limit\n\n"
@@ -990,6 +1079,7 @@ class TestMissingContactOverlay:
 
         assert events == [
             ("goto", f"{base}/"),
+            *SETTLE_WAIT,
             ("delay", 2.0),
             ("goto", overlay),
             ("delay", 2.0),
@@ -1024,6 +1114,7 @@ class TestMissingContactOverlay:
 
         assert events == [
             ("goto", f"{base}/"),
+            *SETTLE_WAIT,
             ("delay", 2.0),
             ("goto", overlay),
             ("delay", 5.0),
@@ -1051,7 +1142,12 @@ class TestMissingContactOverlay:
         with self.browser(reader, mock_page, pages, events, redirects={me: profile}):
             result = await reader.get_my_profile(sections={"contact_info"})
 
-        assert events == [("goto", me), ("delay", 2.0), ("goto", overlay)]
+        assert events == [
+            ("goto", me),
+            *SETTLE_WAIT_LOADED,
+            ("delay", 2.0),
+            ("goto", overlay),
+        ]
         assert result["url"] == profile
         assert result["sections"] == {"main_profile": PROFILE_TEXT}
         assert result["section_errors"] == {"contact_info": _missing_root(overlay)}
@@ -1665,6 +1761,45 @@ class TestGetSidebarProfiles:
         mock_page.evaluate.assert_awaited_once()  # no show_all JS call
         assert result["sidebar_profiles"]["explore_premium_profiles"] == ["/in/carol/"]
 
+    @pytest.mark.parametrize(
+        "show_all_url",
+        [
+            "https://evil.example/in/alice/",
+            "https://linkedin.com.evil.example/search/results/people/",
+            "http://www.linkedin.com/search/results/people/",
+            "javascript:alert(1)",
+        ],
+    )
+    async def test_skips_show_all_that_is_not_a_linkedin_url(
+        self, mock_page, show_all_url
+    ):
+        """A Show all href off LinkedIn is never navigated to."""
+        sidebar_js_result = {
+            "sections": {"more_profiles_for_you": ["/in/alice/"]},
+            "showAllUrls": {"more_profiles_for_you": show_all_url},
+        }
+        mock_page.evaluate = AsyncMock(return_value=sidebar_js_result)
+        mock_page.url = "https://www.linkedin.com/in/testuser/"
+
+        reader = _reader(mock_page)
+        navigate_mock = AsyncMock()
+        with (
+            patch.object(PageNavigator, "_navigate_to_page", navigate_mock),
+            patch(
+                "linkedin_mcp_server.linkedin.session.detect_rate_limit",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "linkedin_mcp_server.linkedin.session.handle_modal_close",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+        ):
+            result = await reader.get_sidebar_profiles("testuser")
+
+        navigate_mock.assert_awaited_once_with("https://www.linkedin.com/in/testuser/")
+        assert result["sidebar_profiles"]["more_profiles_for_you"] == ["/in/alice/"]
+
     async def test_skips_show_all_when_page_redirects_to_premium(self, mock_page):
         """If navigating to Show all lands on a /premium URL, skip that section."""
         sidebar_js_result = {
@@ -1884,6 +2019,29 @@ class TestSearchPeople:
 
         assert "currentCompany" not in result["url"]
 
+    async def test_search_people_connection_of_filter(self, mock_page):
+        reader = _reader(mock_page)
+        profile_id = "ACoAADdZSNYBiaacxEw6je-wVIKjGkKp-it0gD8"
+        with patch.object(
+            reader._capture,
+            "capture",
+            new_callable=AsyncMock,
+            return_value=extracted("Jane Doe"),
+        ):
+            result = await reader.search_people(
+                "", network=["F"], connection_of=profile_id
+            )
+
+        assert f"connectionOf=%5B%22{profile_id}%22%5D" in result["url"]
+        assert "network=%5B%22F%22%5D" in result["url"]
+
+    async def test_search_people_rejects_vanity_connection_of(self, mock_page):
+        reader = _reader(mock_page)
+        with pytest.raises(ValueError, match="LinkedIn profile id"):
+            await reader.search_people("", connection_of="williamhgates")
+
+        mock_page.goto.assert_not_awaited()
+
     async def test_search_people_combines_all_filters(self, mock_page):
         reader = _reader(mock_page)
         with patch.object(
@@ -1894,12 +2052,12 @@ class TestSearchPeople:
         ):
             result = await reader.search_people(
                 "engineer",
-                location="Seattle",
+                location="103644278",
                 network=["F"],
                 current_company="1115",
             )
 
         assert "keywords=engineer" in result["url"]
-        assert "location=Seattle" in result["url"]
+        assert "geoUrn=%5B%22103644278%22%5D" in result["url"]
         assert "network=%5B%22F%22%5D" in result["url"]
         assert "currentCompany=%5B%221115%22%5D" in result["url"]

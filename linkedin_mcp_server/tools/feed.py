@@ -16,9 +16,15 @@ from pydantic import Field
 
 from linkedin_mcp_server.config.schema import DEFAULT_TOOL_TIMEOUT_SECONDS
 from linkedin_mcp_server.dependencies import get_ready_extractor, tool_errors
+from linkedin_mcp_server.error_handler import CodedToolError, ErrorCode
 from linkedin_mcp_server.linkedin.contracts import RATE_LIMITED_SECTION_TEXT
-from linkedin_mcp_server.linkedin.contracts import rate_limited_section_error
+from linkedin_mcp_server.linkedin.contracts import (
+    FilterValidationError,
+    rate_limited_section_error,
+)
 from linkedin_mcp_server.linkedin.link_metadata import Reference
+from linkedin_mcp_server.linkedin.posts import SAVED_POSTS_URL, saved_post_stop_ids
+from linkedin_mcp_server.tools.person import StrList
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +44,7 @@ def register_feed_tools(
     async def get_feed(
         ctx: Context,
         num_posts: Annotated[int, Field(ge=1, le=50)] = 10,
+        max_scrolls: Annotated[int, Field(ge=1, le=12)] | None = None,
     ) -> dict[str, Any]:
         """
         Get posts from the authenticated user's LinkedIn feed.
@@ -47,6 +54,10 @@ def register_feed_tools(
             num_posts: Number of posts to fetch (1-50, default 10).
                        Posts are loaded in batches of ~5 as the page scrolls,
                        so the actual count may slightly exceed the target.
+            max_scrolls: Maximum feed scrolls before returning what has loaded
+                (1-12). Default (None) uses 12. Each scroll can wait up to
+                ~12 s for a new batch, so a lower value returns sooner with
+                fewer posts.
 
         Returns:
             Dict with url, sections (name -> raw text), and optional keys:
@@ -54,7 +65,9 @@ def register_feed_tools(
               entries. URLs are relative paths and may carry either
               ``/feed/update/<urn>/`` (DOM-anchor-derived) or
               ``/posts/<slug>`` (SDUI-derived) shape — both are valid
-              LinkedIn permalinks.
+              LinkedIn permalinks. An entry paired with a rendered post
+              carries that post's URN as ``value`` and may carry ``text``
+              (an excerpt of the post).
             - section_errors: present when the feed is rate-limited or
               extraction fails.
 
@@ -63,13 +76,17 @@ def register_feed_tools(
             should parse sections["feed"] for post bodies.
         """
         extractor = await get_ready_extractor(ctx, tool_name="get_feed")
-        logger.info("Reading feed (num_posts=%d)", num_posts)
+        logger.info(
+            "Reading feed (num_posts=%d, max_scrolls=%s)", num_posts, max_scrolls
+        )
 
         await ctx.report_progress(
             progress=0, total=100, message="Reading the home feed"
         )
 
-        extracted = await extractor.extract_feed(num_posts=num_posts)
+        extracted = await extractor.extract_feed(
+            num_posts=num_posts, max_scrolls=max_scrolls
+        )
 
         url = "https://www.linkedin.com/feed/"
         sections: dict[str, str] = {}
@@ -103,32 +120,40 @@ def register_feed_tools(
     async def get_saved_posts(
         ctx: Context,
         num_posts: Annotated[int, Field(ge=1, le=50)] = 10,
-        stop_fingerprints: list[str] | None = None,
+        stop_at_urns: StrList | None = None,
     ) -> dict[str, Any]:
         """
-        Get posts saved (bookmarked) by the authenticated user.
+        Get posts saved (bookmarked) by the authenticated user, newest first.
 
         Args:
             ctx: FastMCP context for progress reporting
-            num_posts: Number of saved posts to fetch (1-50, default 10).
-            stop_fingerprints: Substrings of already-processed posts (e.g. their
-                first ~80 characters). Scrolling stops as soon as any of them
-                appears in the page.
+            num_posts: Approximate number of saved posts to load (1-50,
+                default 10). It sets the scroll budget, not an exact count.
+            stop_at_urns: URNs of already-processed posts, such as
+                "urn:li:activity:<id>" (a /feed/update/ permalink or a bare
+                id also works). Scrolling stops as soon as one of them has
+                loaded.
 
         Returns:
             Dict with url, sections (saved_posts -> raw text), and optional
             references["saved_posts"] and section_errors.
         """
+        try:
+            # Refused before the browser, as in search_posts.
+            saved_post_stop_ids(stop_at_urns or [])
+        except FilterValidationError as e:
+            raise CodedToolError(str(e), ErrorCode.INVALID_ARGUMENT) from e
+
         extractor = await get_ready_extractor(ctx, tool_name="get_saved_posts")
         logger.info("Reading saved posts (num_posts=%d)", num_posts)
 
         await ctx.report_progress(progress=0, total=100, message="Reading saved posts")
 
         extracted = await extractor.extract_saved_posts(
-            num_posts=num_posts, stop_fingerprints=stop_fingerprints
+            num_posts=num_posts, stop_at_urns=stop_at_urns
         )
 
-        url = "https://www.linkedin.com/my-items/saved-posts/"
+        url = SAVED_POSTS_URL
         sections: dict[str, str] = {}
         references: dict[str, list[Reference]] = {}
         section_errors: dict[str, dict[str, Any]] = {}

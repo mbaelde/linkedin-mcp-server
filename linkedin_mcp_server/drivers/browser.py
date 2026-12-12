@@ -13,12 +13,15 @@ import time
 from pathlib import Path
 from collections.abc import Coroutine, Mapping, Sequence
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
+
+from patchright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from linkedin_mcp_server.common_utils import harden_linkedin_tree, secure_mkdir
 from linkedin_mcp_server.core import (
     AuthenticationError,
     BrowserManager,
-    OffLinkedInLandingError,
+    NetworkError,
     await_deferring_cancels,
     detect_auth_barrier_quick,
     detect_rate_limit,
@@ -47,7 +50,7 @@ from linkedin_mcp_server.exceptions import (
     ProfileRootRefusedError,
 )
 from linkedin_mcp_server.process_tree import (
-    release_browser_guardian,
+    BrowserGuardian,
     start_browser_guardian,
 )
 from linkedin_mcp_server.profile_lease import ProfileLease, get_profile_lease
@@ -96,6 +99,9 @@ _browser_create_lock = asyncio.Lock()
 # walking that registry, and an instance built outside it would silently keep a
 # parent's kernel lock alive in a child.
 _browser_lease: ProfileLease | None = None
+# The serving browser's own crash guardian, holding the source lease. A pending
+# login in this process has its own, so releasing one never frees the other.
+_browser_guardian: BrowserGuardian | None = None
 # Monotonic timestamp of the last completed tool call, for the idle timer.
 _last_activity: float | None = None
 # Tool calls currently driving the browser. The background handoff poll must not
@@ -145,6 +151,9 @@ def experimental_persist_derived_runtime() -> bool:
 def _apply_browser_settings(browser: BrowserManager) -> None:
     """Apply settings to an authenticated browser."""
     config = get_config()
+    # On the context too: tool calls replace the page after each call
+    # (``renew_page``), and a new page takes its default from the context.
+    browser.context.set_default_timeout(config.browser.default_timeout)
     browser.page.set_default_timeout(config.browser.default_timeout)
 
 
@@ -258,8 +267,11 @@ async def _feed_auth_succeeds(
             await _log_feed_failure_context(browser, barrier)
             return False
         return True
-    except OffLinkedInLandingError:
-        # Also the recursive retries' refusal, which runs inside this try.
+    except NetworkError:
+        # Also the recursive retries' verdicts, which run inside this try: an
+        # off-LinkedIn landing, a proxy fault and a feed that did not finish
+        # loading are each already classified, and none of them is a dead
+        # session.
         raise
     except Exception as exc:
         # Before anything else: a proxy fault is not a dead session. Returning
@@ -312,7 +324,23 @@ async def _feed_auth_succeeds(
             # caller an AuthenticationError, whose recovery moves the stored
             # profile aside and starts a login through the same broken proxy.
             raise_if_proxy_configured(exc)
+            # A feed that LinkedIn served but that did not finish loading in
+            # time is a slow page, not a dead session. A signed-out session is
+            # redirected to a login or an auth wall, which the barrier check
+            # above reads from the URL. Retiring the profile here would throw a
+            # working session away and open a login nobody needs.
+            if isinstance(exc, PlaywrightTimeoutError) and _on_the_feed(
+                browser.page.url
+            ):
+                raise NetworkError(
+                    "LinkedIn's feed did not finish loading in time. The saved "
+                    "LinkedIn session was not changed. Run the tool again."
+                ) from exc
         return False
+
+
+def _on_the_feed(url: object) -> bool:
+    return is_linkedin_landing(url) and urlsplit(str(url)).path.rstrip("/") == "/feed"
 
 
 def _launch_options() -> tuple[dict[str, Any], dict[str, int]]:
@@ -699,7 +727,7 @@ async def get_or_create_browser(
 
 async def _create_browser() -> BrowserManager:
     """Create and initialize the singleton (caller holds _browser_create_lock)."""
-    global _browser, _browser_cookie_export_path, _browser_lease
+    global _browser, _browser_cookie_export_path, _browser_lease, _browser_guardian
 
     lease = get_profile_lease()
 
@@ -731,7 +759,7 @@ async def _create_browser() -> BrowserManager:
         took_lease = True
 
     try:
-        start_browser_guardian(lease.guardian_fd())
+        _browser_guardian = start_browser_guardian(lease.guardian_fd())
         browser = await _create_browser_locked()
     except BrowserShutdownUnconfirmedError:
         # A browser from this attempt may still be running on the profile. Keep
@@ -902,6 +930,14 @@ async def _create_browser_locked() -> BrowserManager:
     _browser = browser
     _browser_cookie_export_path = None
     return _browser
+
+
+def release_browser_guardian() -> None:
+    """Release the serving browser's crash guardian, if it has one."""
+    global _browser_guardian
+    guardian, _browser_guardian = _browser_guardian, None
+    if guardian is not None:
+        guardian.release()
 
 
 async def close_browser() -> None:
@@ -1115,10 +1151,69 @@ async def check_rate_limit() -> None:
     await detect_rate_limit(browser.page)
 
 
+def browser_activity() -> dict[str, Any]:
+    """This process's browser as module state records it, without touching one.
+
+    ``idle_seconds`` is ``None`` until a call has ended, as for the idle timer.
+    """
+    idle = None if _last_activity is None else time.monotonic() - _last_activity
+    return {
+        "manager_present": _browser is not None,
+        "page_crashed": _browser.page_crashed if _browser is not None else None,
+        "lifecycle_busy": _browser_lifecycle_lock.locked(),
+        "lease_retained": _browser_lease is not None,
+        "idle_seconds": None if idle is None else round(idle, 1),
+        "calls_in_flight": _calls_in_flight,
+    }
+
+
 def note_call_started() -> None:
     """Record that a tool call is now driving the browser."""
     global _calls_in_flight
     _calls_in_flight += 1
+
+
+#: The whole renewal, both tabs included. ``renew_page`` bounds the old tab's
+#: close itself; this also bounds opening the new one on a wedged browser.
+_RENEW_TAB_TIMEOUT_SECONDS = 20.0
+
+
+async def renew_tab_after_call() -> asyncio.CancelledError | None:
+    """Give the next tool call a fresh tab, so no renderer outlives one call.
+
+    Called by the tool middleware while the call still counts as in flight,
+    so the idle and handoff closes cannot run beside it, and under the
+    lifecycle lock, so no other close or launch can either. A browser that is
+    gone or crashed is left alone: the next call's own checks replace it.
+
+    A cancel is held back until the renewal ends, because the caller runs this
+    in a ``finally`` that still has the lease to release. The first one is
+    returned, not a flag: the caller raises that same exception once the
+    lease is settled, so a request's cancel scope still recognises it as its
+    own. Never raises otherwise; a renewal that fails leaves the old tab in
+    place.
+    """
+
+    async def renew() -> None:
+        async with _browser_lifecycle_lock:
+            browser = _browser
+            if browser is None or browser.page_crashed:
+                return
+            try:
+                await asyncio.wait_for(
+                    browser.renew_page(), timeout=_RENEW_TAB_TIMEOUT_SECONDS
+                )
+            except Exception:
+                logger.warning("Could not renew the browser tab", exc_info=True)
+
+    renewal = asyncio.ensure_future(renew())
+    cancel: asyncio.CancelledError | None = None
+    while not renewal.done():
+        try:
+            await asyncio.shield(renewal)
+        except asyncio.CancelledError as exc:
+            cancel = cancel or exc
+    return cancel
 
 
 def note_activity() -> None:
@@ -1288,11 +1383,12 @@ def reset_browser_for_testing() -> None:
     well would drop one the test never took, and the next test would find a lease
     that reports itself free while the kernel lock is still open.
     """
-    global _browser, _browser_cookie_export_path, _headless
+    global _browser, _browser_cookie_export_path, _headless, _browser_guardian
     global _browser_lease, _last_activity, _calls_in_flight
     _browser = None
     _browser_cookie_export_path = None
     _headless = True
     _browser_lease = None
+    _browser_guardian = None
     _last_activity = None
     _calls_in_flight = 0

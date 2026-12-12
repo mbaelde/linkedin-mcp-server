@@ -47,8 +47,8 @@ def _decode_mount_field(value: str) -> str:
 def mount_records(mountinfo: str) -> tuple[MountRecord, ...]:
     """Parse Linux mountinfo text into mount points and filesystem types."""
     records: list[MountRecord] = []
-    for line in mountinfo.splitlines():
-        fields = line.split()
+    for line in mountinfo.split("\n"):
+        fields = line.split(" ")
         # Fields 0-5 are fixed, then a variable number of optional tags, then
         # the "-" separator with the filesystem type directly behind it.
         # Searching from index 6 keeps a mount point spelled "-" from being
@@ -93,7 +93,7 @@ def require_persistent_profile_mount(
     profile = canonical(profile_dir)
     auth_root = profile.parent
     try:
-        records = mount_records(mountinfo_path.read_text(encoding="utf-8"))
+        records = mount_records(os.fsdecode(mountinfo_path.read_bytes()))
     except OSError as exc:
         raise LoginViewerError(
             f"Cannot verify the Docker profile mount from {mountinfo_path}: {exc}"
@@ -171,9 +171,13 @@ def _require_a_writable_auth_root(auth_root: Path, *, profile: Path) -> None:
 
 
 def viewer_url(token: str) -> str:
-    """Build the token-private noVNC URL understood by Debian vnc_lite.html."""
-    path = quote(f"websockify?token={token}", safe="")
-    return f"http://127.0.0.1:{VIEWER_PORT}/vnc_lite.html#?path={path}&scale=true"
+    """Build the address of the image's ``login.html`` viewer page.
+
+    The token sits in the fragment, which the browser never sends, so only the
+    WebSocket the page opens carries it. The page is
+    ``scripts/login-viewer.html``.
+    """
+    return f"http://127.0.0.1:{VIEWER_PORT}/login.html#token={quote(token, safe='')}"
 
 
 class LoginViewer:

@@ -2,8 +2,8 @@
   "call": {
     "arguments": {
       "num_posts": 10,
-      "stop_fingerprints": [
-        "already processed"
+      "stop_at_urns": [
+        "urn:li:activity:7000000000000000001"
       ]
     },
     "method": "extract_saved_posts"
@@ -12,6 +12,13 @@
     {
       "call": "extract_saved_posts",
       "callback_id": "callback-1",
+      "event": "response",
+      "kind": "listener.add",
+      "section": "saved_posts"
+    },
+    {
+      "call": "extract_saved_posts",
+      "callback_id": "callback-2",
       "event": "framenavigated",
       "kind": "listener.add",
       "section": "saved_posts"
@@ -60,7 +67,7 @@
     },
     {
       "call": "extract_saved_posts",
-      "callback_id": "callback-1",
+      "callback_id": "callback-2",
       "event": "framenavigated",
       "kind": "listener.remove",
       "section": "saved_posts"
@@ -97,36 +104,23 @@
     {
       "call": "extract_saved_posts",
       "kind": "evaluate",
-      "operation": "page_text",
-      "program_digest": "2d7d56761082",
+      "operation": "loaded_post_ids",
+      "program_digest": "75d8a5a0aa65",
+      "section": "saved_posts"
+    },
+    {
+      "actual_scrolls": 2,
+      "call": "extract_saved_posts",
+      "kind": "boundary.scroll_body",
+      "max_scrolls": 1,
+      "pause_time": 1.0,
       "section": "saved_posts"
     },
     {
       "call": "extract_saved_posts",
       "kind": "evaluate",
-      "operation": "body_scroll_height",
-      "program_digest": "745e6e31cb7e",
-      "section": "saved_posts"
-    },
-    {
-      "call": "extract_saved_posts",
-      "kind": "evaluate",
-      "operation": "scroll_window_bottom",
-      "program_digest": "7cd6ac0c4aa5",
-      "section": "saved_posts"
-    },
-    {
-      "call": "extract_saved_posts",
-      "kind": "sleep",
-      "reason": "sleep",
-      "seconds": 0.5,
-      "section": "saved_posts"
-    },
-    {
-      "call": "extract_saved_posts",
-      "kind": "evaluate",
-      "operation": "body_scroll_height",
-      "program_digest": "745e6e31cb7e",
+      "operation": "loaded_post_ids",
+      "program_digest": "75d8a5a0aa65",
       "section": "saved_posts"
     },
     {
@@ -140,12 +134,19 @@
       "operation": "root_content",
       "program_digest": "e6b2be4ebddd",
       "section": "saved_posts"
+    },
+    {
+      "call": "extract_saved_posts",
+      "callback_id": "callback-3",
+      "event": "response",
+      "kind": "listener.remove",
+      "section": "saved_posts"
     }
   ],
   "result": {
     "references": [],
     "text": "Saved posts content"
   },
-  "scenario": "extract_saved_posts__bottom_stop",
+  "scenario": "extract_saved_posts__urn_stop",
   "schema_version": 1
 }

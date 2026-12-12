@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -22,8 +23,12 @@ from linkedin_mcp_server.linkedin.contracts import (
     rate_limited_section_error,
 )
 from linkedin_mcp_server.linkedin.identifiers import job_view_url, normalize_job_id
-from linkedin_mcp_server.linkedin.job_pages import JobPageReader
+from linkedin_mcp_server.linkedin.job_pages import (
+    EasyApplyDraftLeftError,
+    JobPageReader,
+)
 from linkedin_mcp_server.linkedin.job_policy import (
+    EasyApplyAnswer,
     JOB_SEARCH_PATHS,
     RESULTS_PER_LINKEDIN_PAGE,
     SAVED_JOBS_PAGE_SIZE,
@@ -32,10 +37,12 @@ from linkedin_mcp_server.linkedin.job_policy import (
     SCROLL_BUDGET_TOTAL,
     SCROLL_DEADLINE_MAX,
     SEARCH_TIMEOUT_FRACTION,
+    WORLDWIDE_GEO_ID,
     JobsTrackerStage,
     apply_link_missing_section_error,
     dropped_filters_section_error,
     dropped_offset_section_error,
+    easy_apply_draft_section_error,
     label_similar_jobs,
     lost_keywords_section_error,
     missing_description_section_error,
@@ -50,12 +57,35 @@ from linkedin_mcp_server.linkedin.session import NAV_DELAY
 from linkedin_mcp_server.linkedin.text import (
     JOB_APPLY_EN_US,
     JOB_POSTING_EN_US,
+    JOB_SAVE_EN_US,
     JOB_SEARCH_EN_US,
     JobApplyTextTable,
+    JobSaveTextTable,
     JobSearchTextTable,
 )
 
 logger = logging.getLogger(__name__)
+
+# Why a posting could not be saved, for each state that shows no lone Save
+# control. Applied and closed postings show none at all.
+_SAVE_REFUSALS: dict[str, str] = {
+    "applied": (
+        "Job {job_id} has been applied to, and an applied posting has no Save "
+        "control. The job tracker lists it under applied jobs."
+    ),
+    "closed": (
+        "Job {job_id} no longer accepts applications, and a closed posting has "
+        "no Save control."
+    ),
+    "ambiguous": (
+        "Job {job_id}'s posting shows more than one Save control, so none was clicked."
+    ),
+    "absent": "Job {job_id}'s posting shows no Save control.",
+    "unreadable_language": (
+        "Job {job_id}'s posting is not in English, the only language whose "
+        "Save labels are known, so nothing was clicked."
+    ),
+}
 
 
 def _on_tracker_tab(url: str, stage: JobsTrackerStage) -> bool:
@@ -91,12 +121,14 @@ class JobReader:
         pages: JobPageReader,
         search_text: JobSearchTextTable = JOB_SEARCH_EN_US,
         apply_text: JobApplyTextTable = JOB_APPLY_EN_US,
+        save_text: JobSaveTextTable = JOB_SAVE_EN_US,
     ):
         self._navigator = navigator
         self._capture = capture
         self._pages = pages
         self._search_text = search_text
         self._apply_text = apply_text
+        self._save_text = save_text
 
     async def read_job(self, job_id: str) -> dict[str, Any]:
         """Read a single job posting.
@@ -179,6 +211,124 @@ class JobReader:
             result["section_errors"] = {"apply": apply_link_missing_section_error()}
         return result
 
+    async def get_easy_apply_form(self, job_id: str) -> dict[str, Any]:
+        """Read the questions of a posting's Easy Apply form.
+
+        Returns:
+            {url, apply: {type}, form?: {steps, complete}}, with form present
+            for Easy Apply postings only, or {url, section_errors} when the
+            form could not be read. A draft left undiscarded is a section
+            error beside the form, or in place of it when the read failed too.
+        """
+        job_id = normalize_job_id(job_id)
+        url = job_view_url(job_id, "/")
+        try:
+            read = await self._pages.read_easy_apply_form(url, job_id, self._apply_text)
+        except LinkedInOperationError:
+            raise
+        except EasyApplyDraftLeftError as e:
+            logger.warning(
+                "Failed to read the Easy Apply form of %s: %s", url, e.__cause__
+            )
+            return {
+                "url": url,
+                "section_errors": {"form": easy_apply_draft_section_error()},
+            }
+        except Exception as e:
+            logger.warning("Failed to read the Easy Apply form of %s: %s", url, e)
+            return {
+                "url": url,
+                "section_errors": {
+                    "form": build_issue_diagnostics(
+                        e,
+                        context="get_easy_apply_form",
+                        target_url=url,
+                        section_name="form",
+                    )
+                },
+            }
+
+        result: dict[str, Any] = {"url": url, "apply": {"type": read.type}}
+        if read.type == "easy_apply":
+            result["form"] = {"steps": list(read.steps), "complete": read.complete}
+        if not read.discarded:
+            result["section_errors"] = {"form": easy_apply_draft_section_error()}
+        return result
+
+    async def submit_easy_apply(
+        self,
+        job_id: str,
+        answers: Mapping[str, EasyApplyAnswer] | None = None,
+        follow_company: bool = False,
+        confirm_submit: bool = False,
+    ) -> dict[str, Any]:
+        """Answer a posting's Easy Apply form, and send it when asked to.
+
+        Returns:
+            {url, apply: {type}, submitted, form?: {steps, complete}, follow?,
+            confirmation?}, with form present for Easy Apply postings only and
+            shaped as get_easy_apply_form's. follow is the state the
+            follow-the-company checkbox ended in, and confirmation is what
+            LinkedIn said about a submitted application, its own modal or the
+            posting's applied line; it is absent when neither spoke, which says
+            nothing about whether the application was sent. An answer the form
+            refuses raises; a form that could not be walked at all is a section
+            error, as is a draft left undiscarded.
+        """
+        job_id = normalize_job_id(job_id)
+        url = job_view_url(job_id, "/")
+        try:
+            read = await self._pages.submit_easy_apply(
+                url,
+                job_id,
+                self._apply_text,
+                answers or {},
+                confirm_submit=confirm_submit,
+                follow_company=follow_company,
+            )
+        except LinkedInOperationError:
+            raise
+        except EasyApplyDraftLeftError as e:
+            logger.warning(
+                "Failed to answer the Easy Apply form of %s: %s", url, e.__cause__
+            )
+            return {
+                "url": url,
+                "submitted": False,
+                "section_errors": {"form": easy_apply_draft_section_error()},
+            }
+        except Exception as e:
+            logger.warning("Failed to answer the Easy Apply form of %s: %s", url, e)
+            return {
+                "url": url,
+                "submitted": False,
+                "section_errors": {
+                    "form": build_issue_diagnostics(
+                        e,
+                        context="submit_easy_apply",
+                        target_url=url,
+                        section_name="form",
+                    )
+                },
+            }
+
+        result: dict[str, Any] = {
+            "url": url,
+            "apply": {"type": read.type},
+            "submitted": read.submitted,
+        }
+        if read.type == "easy_apply":
+            result["form"] = {"steps": list(read.steps), "complete": read.complete}
+        if read.follow is not None:
+            result["follow"] = read.follow
+        # Empty is not an account of anything, and a key carrying it reads as
+        # one. Absent says the same thing without the invitation to read it.
+        if read.confirmation:
+            result["confirmation"] = read.confirmation
+        if not read.discarded:
+            result["section_errors"] = {"form": easy_apply_draft_section_error()}
+        return result
+
     async def search_jobs(
         self,
         keywords: str,
@@ -191,6 +341,7 @@ class JobReader:
         easy_apply: bool = False,
         sort_by: str | None = None,
         tool_timeout: float = DEFAULT_TOOL_TIMEOUT_SECONDS,
+        start: int = 0,
     ) -> dict[str, Any]:
         """Search for jobs with pagination and job ID extraction.
 
@@ -208,9 +359,15 @@ class JobReader:
             work_type: Filter by work type (on_site, remote, hybrid)
             easy_apply: Only show Easy Apply jobs
             sort_by: Sort results (date, relevance)
+            tool_timeout: Seconds the caller allows the whole search
+            start: Result offset of the first page, usually a previous
+                call's ``pagination.next_offset``
 
         Returns:
-            {url, sections: {search_results: text}, job_ids: [str]}
+            {url, sections: {search_results: text}, job_ids: [str],
+            pagination: {pages_fetched, next_offset, reason}}. ``pagination``
+            is absent when a failure stopped the search, which
+            ``section_errors`` then explains.
         """
         base_url = build_job_search_url(
             keywords,
@@ -240,6 +397,13 @@ class JobReader:
         # then cover only some of `job_ids`, and a caller takes a job missing
         # from it as not promoted.
         promoted_complete = True
+        # Why paging stopped, for every stop that is not a failure. A search
+        # the clock or `max_pages` cut short otherwise has exactly the shape
+        # of one that ran out of results, and only the caller knows whether
+        # asking again would help. Left unset by a failure, whose
+        # `section_errors` entry already says why the list ends there.
+        stop_reason: str | None = None
+        pages_fetched = 0
 
         # The search-wide scroll budget is spent as it goes rather than
         # divided up front, because dividing it charges every navigation for
@@ -251,7 +415,7 @@ class JobReader:
         scroll_budget_left = SCROLL_BUDGET_TOTAL
         # The offset follows what the pages actually rendered. LinkedIn's own
         # stride would skip every result it renders beyond it.
-        offset = 0
+        offset = start
 
         # The next navigation is costed from the slowest one so far rather than
         # a constant: the real figure is 6.5s and the `goto` timeout alone is
@@ -271,6 +435,7 @@ class JobReader:
                     offset,
                     total_pages,
                 )
+                stop_reason = "complete"
                 break
 
             elapsed = time.monotonic() - started
@@ -283,6 +448,7 @@ class JobReader:
                     NAV_DELAY + slowest_page,
                     budget,
                 )
+                stop_reason = "time_budget"
                 break
 
             if page_num > 0:
@@ -316,6 +482,7 @@ class JobReader:
                     page_deadline=started + budget,
                 )
                 extracted = capture.section
+                pages_fetched += 1
                 slowest_page = max(slowest_page, time.monotonic() - page_started)
                 scroll_budget_left = max(
                     0.0, scroll_budget_left - capture.scroll_seconds
@@ -396,8 +563,9 @@ class JobReader:
                 # LinkedIn merely renamed would return nothing at all.
                 landed_query = parse_qs(parsed_url.query)
                 asked = parse_qs(urlparse(base_url).query)
-                is_no_match = bool(extracted.text) and self._search_text.shows_no_match(
-                    extracted.text
+                is_no_match = bool(extracted.text) and (
+                    self._search_text.shows_no_match(extracted.text)
+                    or await self._matches_none_before_notice(extracted.text)
                 )
                 asked_keywords = asked.get("keywords", [""])[0]
                 landed_keywords = landed_query.get("keywords", [""])[0]
@@ -450,6 +618,7 @@ class JobReader:
                     # The route and query survived, so this is a real empty
                     # result rather than a redirect that silently replaced the
                     # search. Do not read ids from a DOM that supplied no text.
+                    stop_reason = "complete"
                     break
 
                 if is_no_match:
@@ -463,10 +632,15 @@ class JobReader:
                         "Search page %d shows recommendations, not results",
                         page_num + 1,
                     )
-                    if not all_job_ids:
+                    # Only a search read from its first result can have
+                    # matched nothing. A resumed one reaching this page has
+                    # run past the end of a list an earlier call read from,
+                    # so it is complete like the case after real results.
+                    if not all_job_ids and start == 0:
                         section_errors["search_results"] = (
                             no_matching_jobs_section_error(keywords)
                         )
+                    stop_reason = "complete"
                     break
 
                 if page_num == 0:
@@ -508,6 +682,7 @@ class JobReader:
                     if page_refs:
                         page_references.extend(page_refs)
                     logger.debug("No new job IDs on page %d, stopping", page_num + 1)
+                    stop_reason = "no_new_ids"
                     break
 
                 # Best effort, like the page count: a read that fails costs the
@@ -545,9 +720,13 @@ class JobReader:
                     section_name="search_results",
                 )
                 break
+        else:
+            stop_reason = "max_pages"
 
         result: dict[str, Any] = {
-            "url": base_url,
+            # The first page this call asked for, so a resumed search names
+            # the offset it read from rather than the search's first page.
+            "url": base_url if start == 0 else f"{base_url}&start={start}",
             "sections": {"search_results": "\n---\n".join(page_texts)}
             if page_texts
             else {},
@@ -576,7 +755,40 @@ class JobReader:
                 )
         if section_errors:
             result["section_errors"] = section_errors
+        if stop_reason is not None:
+            result["pagination"] = {
+                "pages_fetched": pages_fetched,
+                "next_offset": offset,
+                "reason": stop_reason,
+            }
         return result
+
+    async def _matches_none_before_notice(self, text: str) -> bool:
+        """Whether the redesigned search put no result above its notice.
+
+        That search has no no-match page. A query matching nothing renders
+        the promoted cards, then the notice saying what follows may not be an
+        exact match, then a full page of unrelated postings, under "99+
+        results" like any other search. Measured live on a nonsense query:
+        three promoted cards above the notice. A narrow query put 24 cards
+        above it, and the broad ones never showed it.
+
+        False when the read fails or finds no notice, which keeps the page,
+        as every search was read before.
+        """
+        notice = self._search_text.inexact_notice(text)
+        if notice is None:
+            return False
+        try:
+            organic = await self._pages._count_organic_before_notice(
+                notice, self._search_text.promoted_label
+            )
+        except LinkedInOperationError:
+            raise
+        except Exception as e:
+            logger.debug("Could not read results above the notice: %s", e)
+            return False
+        return organic == 0
 
     async def get_saved_jobs(
         self, max_pages: int = 3, stage: JobsTrackerStage = "saved"
@@ -767,3 +979,95 @@ class JobReader:
         if section_errors:
             result["section_errors"] = section_errors
         return result
+
+    async def save_job(self, job_id: str) -> dict[str, Any]:
+        """Save a job posting to the account's saved jobs.
+
+        Clicks the posting's Save control, which turns to Saved. That is not
+        yet a change LinkedIn kept, so the posting is loaded again and has to
+        show Saved too. A posting that already shows Saved is left alone.
+
+        Only an open posting the account has not applied to shows the control.
+        An applied or closed one raises, naming which, rather than answering
+        either way: whether such a job is saved shows only in the job tracker.
+
+        Returns:
+            {url, job_id, saved: True, already_saved}
+        """
+        job_id = normalize_job_id(job_id)
+        url = job_view_url(job_id, "/")
+        state = await self._pages.read_save_control(job_id, self._save_text)
+        if state == "unsaved":
+            if not await self._pages.click_save_control(self._save_text):
+                raise LinkedInOperationError(
+                    f"The Save control of job {job_id} was clicked, but it did "
+                    "not turn to Saved."
+                )
+            await asyncio.sleep(NAV_DELAY)
+            state = await self._pages.read_save_control(job_id, self._save_text)
+            if state != "saved":
+                raise LinkedInOperationError(
+                    f"The Save control of job {job_id} turned to Saved, but "
+                    "the posting did not show it as saved after a reload."
+                )
+            return {"url": url, "job_id": job_id, "saved": True, "already_saved": False}
+        if state == "saved":
+            return {"url": url, "job_id": job_id, "saved": True, "already_saved": True}
+        raise LinkedInOperationError(_SAVE_REFUSALS[state].format(job_id=job_id))
+
+    async def dismiss_job(self, job_id: str) -> dict[str, Any]:
+        """Dismiss a job from job search, so later searches no longer show it.
+
+        Acts on the job's card in the first page of a worldwide search for
+        the title and company its posting names, which has to list it: a
+        search by `currentJobId` shows the job only in the detail pane, which
+        has no dismiss control. Worldwide, because a search without a location
+        is scoped to the account's remembered one. The card turning to its
+        undo state is not yet a change LinkedIn kept, so the search is loaded
+        again and must not list the job either, while rendering the other
+        cards it showed before. Irreversible: the undo is
+        offered only in place, before any reload.
+
+        A dismissed job and a search that missed it look the same, since
+        neither lists the job, so a job the search does not list is an error
+        naming both.
+
+        Returns:
+            {url, job_id, keywords, dismissed: True, already_dismissed}
+        """
+        job_id = normalize_job_id(job_id)
+        card_title, company = await self._pages.read_posting_title(job_id)
+        keywords = f"{card_title} {company}"
+        url = f"{build_job_search_url(keywords)}&geoId={WORLDWIDE_GEO_ID}"
+        await asyncio.sleep(NAV_DELAY)
+        outcome, cards = await self._pages.dismiss_search_card(url, job_id)
+        if outcome == "absent":
+            raise LinkedInOperationError(
+                f"Job {job_id} is not on the first page of a worldwide search "
+                f"for {keywords!r}. Either it is already dismissed, or that "
+                "search does not list it on its first page."
+            )
+        if outcome == "no_button":
+            raise LinkedInOperationError(
+                f"Job {job_id} is in the search results, but its dismiss button "
+                "could not be found."
+            )
+        if outcome == "not_dismissed":
+            raise LinkedInOperationError(
+                f"The dismiss button of job {job_id} was clicked, but its card "
+                "did not change."
+            )
+        if outcome == "dismissed":
+            await asyncio.sleep(NAV_DELAY)
+            if await self._pages.search_lists_job(url, job_id, cards - 1):
+                raise LinkedInOperationError(
+                    f"Job {job_id} was dismissed, but it was back in the search "
+                    "after a reload."
+                )
+        return {
+            "url": url,
+            "job_id": job_id,
+            "keywords": keywords,
+            "dismissed": True,
+            "already_dismissed": outcome == "already_dismissed",
+        }

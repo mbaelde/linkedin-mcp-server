@@ -3,6 +3,7 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 - Before changing repository knowledge, invariant comments, or temporary migration artifacts, read the [knowledge policy](docs/knowledge-policy.md).
+- To cut a release, read [.agents/skills/release/SKILL.md](.agents/skills/release/SKILL.md).
 
 ## Development Commands
 
@@ -22,7 +23,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Voyager / private API.** Out of scope. [Read the rendered page](docs/decisions/2026-09-16-rendered-page.md).
 - **One section = one navigation.** Each entry in `PERSON_SECTIONS` / `COMPANY_SECTIONS` (`linkedin/fields.py`) maps to exactly one page navigation. Never combine multiple URLs behind a single section.
 - **Minimize DOM dependence.** Prefer innerText and URL navigation over DOM selectors. When DOM access is unavoidable, use minimal generic selectors (`a[href*="/jobs/view/"]`) — never class names tied to LinkedIn's layout.
-- **Detection must be locale-independent.** Classification logic — connection state, action availability, button identity — must rely on URL patterns (`/preload/custom-invite/?vanityName=USER`, `/in/USER/edit/intro/`, `/messaging/compose/`), attribute *presence* (`aria-label` exists, `aria-expanded` exists, `aria-disabled` exists), or structural counts — never on text values like "Connect", "Follow", "Message", "1st", "Pending". The verb in an `aria-label` is locale-dependent; whether the attribute exists is not. Where text is genuinely the only signal, guard it behind an explicit per-locale table and document the limitation in code.
+- **Throttling is a status, not a sentence.** LinkedIn's 429 (and its own 999) is read from the responses the page receives, never from words on the page, which are translated. `core/throttle.py` records them for the length of one call, and a call that fails says what LinkedIn refused, even when its error would otherwise be masked. [Read the decision](docs/decisions/2026-09-23-throttling-is-a-status.md).
+- **Detection must be locale-independent.** Classification logic — connection state, action availability, button identity — must rely on URL patterns (`/preload/custom-invite/?vanityName=USER`, `/in/USER/edit/intro/`, `/messaging/compose/`), attribute *presence* (`aria-label` exists, `aria-expanded` exists, `aria-disabled` exists), or structural counts — never on text values like "Connect", "Follow", "Message", "1st", "Pending". The verb in an `aria-label` is locale-dependent; whether the attribute exists is not. Where text is genuinely the only signal, key an explicit per-locale table by the page's `document.documentElement.lang`.
+- **Easy Apply opens one of two dialogs, and the posting's control says which.**
+  An anchor into the posting's `/apply/` route opens one inside the open shadow
+  root of `div#interop-outlet`, so `document.querySelector` finds no dialog, no
+  combobox and no suggestion list. CSS locators pierce an open root on their
+  own, and the programs that do run in the page walk `element.shadowRoot`
+  themselves; swapping either for a document query reaches nothing live. A
+  `<button>` opens a native `<dialog>` in the document instead, whose buttons
+  carry no attribute at all: the footer's last button moves forward, and it is
+  Submit only on the page whose progress bar reads 100, or on a one-page form,
+  which has no progress bar, no Back and the follow box. Its ids are React's
+  `«r8»`, which JSON quoting corrupts for CSS, and a clicked radio or checkbox
+  comes back under a new one. Both dialogs are measured in
+  `docs/easy-apply-markup.md`.
 
 ## Browser Identity Rules
 
@@ -147,10 +162,20 @@ Optional additional keys:
 - `job_ids: [id, ...]` (search_jobs and get_saved_jobs)
 - `total: {count, exact}` (search_jobs only) — the result count LinkedIn advertises on the first page; `exact` is false for a lower bound such as "500+"
 - `promoted_job_ids: [id, ...]` (search_jobs only) — the subset of `job_ids` shown as promoted; present only when every page could be read, so an empty list means none were
-- `references["feed"]` (get_feed only) — every entry is `kind: "feed_post"`; non-post anchors (sidebar profiles, employer logos) are filtered. URLs may carry either `/feed/update/<urn>/` (DOM-anchor-derived) or `/posts/<slug>` (SDUI-derived) form; both are valid LinkedIn permalinks. Cap is 50 entries, matching `get_feed`'s `num_posts` ceiling.
+- `pagination: {pages_fetched, next_offset, reason}` (search_jobs only) — why paging stopped: `complete`, `max_pages`, `time_budget` or `no_new_ids`; `next_offset` is the `start` the next page would have used, and passing it back as `start` with the same arguments continues the search. Absent when a failure stopped the search, which `section_errors` then explains; a `filters_dropped` or `no_matching_jobs` entry is not a failure and keeps it
+- `references["feed"]` (get_feed only) — every entry is `kind: "feed_post"`; non-post anchors (sidebar profiles, employer logos) are filtered. URLs may carry either `/feed/update/<urn>/` (DOM-anchor-derived) or `/posts/<slug>` (SDUI-derived) form; both are valid LinkedIn permalinks. An entry paired with a rendered post carries that post's URN as `value` and may carry `text` (an excerpt of the post); a post whose own markup does not name exactly one post URN is not paired, rather than given a guessed URL. Cap is 50 entries, matching `get_feed`'s `num_posts` ceiling.
 - `references["search_results"]` (search_posts only) — DOM references first, then up to 50 `kind: "feed_post"` permalinks read from the page's JSON/document payload responses (`/feed/update/<urn>/` or `/posts/<slug>`, both valid). Captured permalinks are appended, not aligned to result order.
+- `references["posts"]` (get_company_posts, and the posts section of get_person_profile and get_company_profile) — the same as `search_results`: DOM references first, then up to 50 `kind: "feed_post"` permalinks read from the page's payload responses, since a posts page renders no permalink anchor per post.
 - `apply: {type, url?}` (get_job_apply_url, which returns no `sections`) — `type` is `easy_apply`, `external`, `applied`, `closed` or `unknown`; `url` is the employer's application link as LinkedIn gives it, never opened, present for external postings
 - `apply: {type}` (get_job_details) — `type` is `applied` or `closed`, read from the posting's text above its description without clicking; absent for an open posting and for one whose description heading was not captured
+- `time_zone: {id?, utc_offset}` (get_inbox, get_conversation and search_conversations, when they return text) — the zone the page renders message times in, read from the browser rather than set on it; `id` is the IANA name Chromium reports (possibly an older link, such as `Asia/Calcutta`), `utc_offset` is `+HH:MM` at the time of the read
+- `reply_to_conversation` returns no `sections`: `{url, status, message, recipient_selected, sent, retry_safe, thread_id, participant}`, the `send_message` fields plus the thread and the name its title shows (null when unread)
+- `archive_conversation` returns no `sections`: `{url, thread_id, participant, status}`, with `status` `archived` or `already_archived`; anything else raises
+- `save_job` returns no `sections`: `{url, job_id, saved: true, already_saved}`, where `url` is the posting; an applied or closed posting, which shows no Save control, raises
+- `dismiss_job` returns no `sections`: `{url, job_id, keywords, dismissed: true, already_dismissed}`, where `url` is the worldwide search for `keywords`, the title and company its posting names
+- `form: {steps: [{heading?, progress?, fields: [{label, type, required, options?, options_total?, selected?, value?, max_length?, error?}]}], complete}` (get_easy_apply_form and submit_easy_apply, which return `apply: {type}` beside it and no `sections`) — present for Easy Apply postings only; `complete` is false when steps after the last one were not read, and `error` marks the fields LinkedIn refused on that step. submit_easy_apply adds `submitted`, the form as it left it, and `follow` and `confirmation` where they apply — `confirmation` is LinkedIn's own modal or, where none renders, the posting's applied line, and is absent when neither appeared, which says nothing about whether the application was sent
+
+A failed call is an error result whose `_meta["linkedin.dev/error"]` is `{v, code, retry_after?}`. `ErrorCode` in `error_handler.py` is the closed set. Raise a failure through `raise_tool_error` or as `CodedToolError`, and build an error result the server returns instead of raising with `error_result`; a bare `ToolError` reads as `internal`.
 
 ## Tests
 
@@ -214,67 +239,6 @@ section LinkedIn rate-limits, `send_message` takes three, and
 - On a login challenge, a CAPTCHA, or a rate-limit page, stop all live checks
   for 24 hours.
 
-## Release Process
-
-```bash
-git checkout main && git pull
-uv version --bump minor          # or: major, patch — updates pyproject.toml AND uv.lock
-uv run towncrier build --version "$(uv version --short)" --yes
-# optional: under the new version heading in docs/CHANGELOG.md, above the categories, add a `### Highlights` list of up to three `**Lead-in.** sentence ([#N](link))` bullets
-git add pyproject.toml uv.lock docs/CHANGELOG.md  # docs/CHANGELOG.md again, for the Highlights edit
-gt create -m "chore(release): Bump version to X.Y.Z"
-gt submit                        # merge PR to trigger release workflow
-```
-
-The CI release workflow automatically updates `manifest.json`, `docker-compose.yml`, `.github/mcp/server.json` and the Codex, Claude Code, and Cursor plugin manifests under `plugins/linkedin-mcp-server/`. Do not update them manually.
-
-After the workflow completes, file a PR against
-[`docker/mcp-registry`](https://github.com/docker/mcp-registry) updating
-`servers/linkedin-mcp-server/server.yaml`. Docker's own sweep refreshes
-`source.commit` only, and only for images in its `mcp/` namespace
-(`cmd/ci/update_pins.go`); this entry names `stickerdaniel/linkedin-mcp-server`,
-so neither its tag nor its pin ever moves on its own. Skipping it is why that
-entry sat on 1.4.0 for a year.
-
-The first such PR is more than a tag: that entry still advertises a
-`LINKEDIN_COOKIE` secret and a `USER_AGENT` field for an authentication path
-this server no longer has, and `USER_AGENT` now refuses to start
-(`config/loaders.py`). It needs the session directory as a mount instead. Docker
-validates a changed entry by pulling the image and listing its tools over stdio,
-so the tag it moves to has to be a release where that works.
-
-**Cursor Marketplace:** after the plugin is on `main`, submit this public repository at [cursor.com/marketplace/publish](https://cursor.com/marketplace/publish). Review is manual; the checklist is in [Cursor's plugin reference](https://cursor.com/docs/reference/plugins) (kebab-case name, relative paths, committed logo, README, local install verified).
-
-`.github/mcp/server.json` is a different registry: the official one at
-`registry.modelcontextprotocol.io`, which is a service reached through
-`mcp-publisher` and has no PR flow. Use the explicit path for
-`mcp-publisher validate .github/mcp/server.json` or
-`mcp-publisher publish .github/mcp/server.json`. This server has never been listed there.
-Publishing is a maintainer decision rather than a release step, and it cannot
-succeed before a release that carries the `mcp-name` token in `README.md` and
-the `io.modelcontextprotocol.server.name` label in the `Dockerfile`: ownership
-is proved against the *published* PyPI description and image config, so the
-markers have to ship first and no local edit can repair an artifact already on
-PyPI.
-
-Two things about that entry are outside its own control, both measured against
-Docker MCP Gateway, which converts official-registry entries into its catalog.
-Neither is a reason to write the entry differently, and both are reasons not to
-promise that listing alone makes the server work everywhere.
-
-An `isSecret` variable loses its optionality on the way in, because the catalog
-secret keeps only a name and an environment variable, and the add flow then
-treats every converted secret as required. The three optional proxy credentials
-therefore read as missing for anyone who does not use a proxy, which is nearly
-everyone.
-
-A writable host bind needs the operator to name its exact path in
-`MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS`. By default the gateway allows
-binds only under the temporary directories and mounts those read-only, and a
-separate variable widens the read-only set without making anything writable. The
-session directory has to be written to, and no field in `.github/mcp/server.json`
-can ask for that.
-
 ## Commit Messages
 
 - Follow conventional commits: `type(scope): Subject`
@@ -286,15 +250,17 @@ can ask for that.
 Always read [`CONTRIBUTING.md`](.github/CONTRIBUTING.md) before filing an issue or working on this repository.
 
 - Write a short synthetic prompt that would reproduce the PR diff if given to a fresh Claude Code session. Don't copy the user's first message — distill the conversation into a single instruction that captures the full scope of changes. This tells the maintainer what was intended, which is often more useful than reviewing the full diff. Use a Markdown blockquote under a `## Synthetic prompt` heading.
-- End PR bodies with `Generated with <model> for <job> in <tool> via <host>.`
-  Repeat `<model> for <job>` joined by `and`; join jobs with `/`.
-  Humans are `Human`. Ask for unknown values.
+- End PR bodies with `<Job> with <model> (<effort>) in <tool> via <host>.`
+  Repeat `<job> with <model> (<effort>)` joined by `and` for each model that did a job.
+  Example: `Implemented with Claude Opus 5.5 (xhigh) and reviewed with GPT-6 Pro (max) in Claude Code via T3 Code.`
+  Effort is the run's reasoning setting. Read it for each model where the run reports it: the host's thread settings (T3 Code: `modelSelection`), launch flags, the environment (`$CLAUDE_EFFORT`), a subagent's definition or a delegate call. Humans are `Human`. Ask for other unknown values.
+  Write names as their makers do; an operating system is not a host.
   Keep attribution in that line: before pushing, amend agent `Co-authored-by` trailers out of your commits.
 - When implementing a new feature/fix:
   1. Packet: before filing or commenting on a GitHub issue, read [.agents/skills/issue-packet/SKILL.md](.agents/skills/issue-packet/SKILL.md).
   2. Branch from `main`: `feature/issue-number-short-description`
   3. Implement and test
-  4. Update README.md and docs/docker-hub.md if relevant
+  4. Update README.md and docs/docker-hub.md if relevant, with Before and After shots of each changed section ([docs/pr-media.md](docs/pr-media.md))
   5. Create a draft PR; only convert to regular PR when ready to merge. A `feat`, `fix` or breaking (`type!:`) PR then adds `changelog.d/<PR>.<type>.md`; see CONTRIBUTING
   6. Review with AI agents first, then manual review. PRs are squash-merged into `main` (one commit per PR), so keep the PR title as the conventional-commit subject; commits within a PR are for review only. The squash commit title is `<PR title> (#N)`, which an API or CLI merge sets explicitly.
 

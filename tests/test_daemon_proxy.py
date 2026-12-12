@@ -30,6 +30,7 @@ from owner_hop import reach_owners_in_process as _reach_owners_in_process
 
 from linkedin_mcp_server.config.schema import AppConfig
 from linkedin_mcp_server.daemon.discovery import Attachment
+from linkedin_mcp_server.error_handler import ERROR_META_KEY
 from linkedin_mcp_server.daemon.descriptor import build, new_instance_id, new_token
 from linkedin_mcp_server.daemon import descriptor as daemon_descriptor
 from linkedin_mcp_server.daemon.forwarder import (
@@ -1076,6 +1077,7 @@ class TestRepeatingOnlyWhatIsSafe:
         )
         assert answer.is_error is True
         assert answer.structured_content is not None
+        assert answer.meta[ERROR_META_KEY]["code"] == "outcome_unknown"
         return answer.structured_content
 
     @staticmethod
@@ -1870,7 +1872,8 @@ class TestRecoveringThroughTheWholeProxy:
         """A read or render names nothing that exists, owner or not.
 
         Answered as FastMCP answers any unknown name, never as the departure
-        a tool call would report.
+        a tool call would report. FastMCP 4.2 resolves a Prefab renderer URI
+        from the tool listing, so that read is one more way to reach an owner.
         """
         from mcp import MCPError
 
@@ -1878,8 +1881,9 @@ class TestRecoveringThroughTheWholeProxy:
         _reach_owners_in_process(monkeypatch, lambda _url: None)
 
         async with Client(self._proxy(backend)) as client:
-            with pytest.raises(MCPError, match="Resource not found"):
-                await client.read_resource("linkedin://anything")
+            for uri in ("linkedin://anything", "ui://prefab/renderer/anything"):
+                with pytest.raises(MCPError, match="Resource not found"):
+                    await client.read_resource(uri)
             with pytest.raises(MCPError, match="Unknown prompt"):
                 await client.get_prompt("anything")
 

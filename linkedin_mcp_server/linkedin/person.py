@@ -10,6 +10,7 @@ import re
 
 from patchright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from linkedin_mcp_server.core.destination import is_linkedin_landing
 from linkedin_mcp_server.core.exceptions import LinkedInOperationError
 from linkedin_mcp_server.error_diagnostics import build_issue_diagnostics
 from linkedin_mcp_server.linkedin.capture import (
@@ -283,6 +284,10 @@ class PersonReader:
                         sections[section_name] = extracted.text
                         if extracted.references:
                             references[section_name] = extracted.references
+                        # Text with an error is a partial read (a list or a page still
+                        # loading): keep both, so the caller can tell.
+                        if extracted.error:
+                            section_errors[section_name] = extracted.error
                     elif extracted.text == RATE_LIMITED_SECTION_TEXT:
                         section_errors[section_name] = rate_limited_section_error()
                         # Stop rather than walk the remaining sections. Each one
@@ -384,8 +389,8 @@ class PersonReader:
 
         Reads "More profiles for you", "Explore premium profiles", and
         "People you may know" sidebar sections. Follows each "Show all" link to
-        collect the full list; skips any section whose "Show all" URL contains or
-        redirects to /premium.
+        collect the full list; skips any section whose "Show all" URL is not on
+        LinkedIn, or contains or redirects to /premium.
 
         Returns:
             Dict with url and sidebar_profiles mapping section key to list of
@@ -413,6 +418,14 @@ class PersonReader:
         first_show_all = True
         for section_key, show_all_url in show_all_urls.items():
             if "/premium" in show_all_url:
+                continue
+            # The href is read from the page, so it is checked before the
+            # browser goes there, not only after it lands.
+            if not is_linkedin_landing(show_all_url):
+                logger.debug(
+                    "Show all for section %s is not a LinkedIn URL, skipping",
+                    section_key,
+                )
                 continue
 
             if not first_show_all:
@@ -472,12 +485,17 @@ class PersonReader:
         location: str | None = None,
         network: list[str] | None = None,
         current_company: str | None = None,
+        connection_of: str | None = None,
     ) -> dict[str, Any]:
         """Search for people and extract the results page.
 
         Args:
             keywords: Free-text query ("software engineer", "recruiter at Google").
-            location: Optional location filter ("New York", "Remote").
+            location: Optional location filter. LinkedIn's ``geoUrn`` facet
+                only filters on the numeric geo URN id (e.g. ``"103644278"``
+                for the United States); plain-text place names are accepted by
+                the URL but ignored by LinkedIn and return the unfiltered
+                result set, so they raise ``FilterValidationError`` here.
             network: Optional connection-degree filter. Each element is one of
                 ``"F"`` (1st-degree), ``"S"`` (2nd-degree), ``"O"`` (3rd-degree
                 and beyond). Example: ``["F"]`` to only return 1st-degree
@@ -491,6 +509,12 @@ class PersonReader:
                 unfiltered result set. Look up a company's URN via
                 ``get_company_profile`` -- it is exposed under
                 ``references["about"]``.
+            connection_of: Optional profile id (``"ACoAAB..."``, as
+                ``get_person_profile`` returns it in ``profile_urn``). Limits
+                results to that member's connections; with ``network=["F"]``
+                that is the mutual connections. LinkedIn drops the facet
+                silently when the member is 3rd-degree or beyond, returning
+                the unfiltered network rather than an empty list.
 
         Returns:
             {url, sections: {name: text}}
@@ -502,6 +526,7 @@ class PersonReader:
             location=location,
             network=network,
             current_company=current_company,
+            connection_of=connection_of,
         )
         extracted = await self._capture.capture(
             url,

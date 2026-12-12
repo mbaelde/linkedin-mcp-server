@@ -149,6 +149,48 @@ _JOB_APPLY_TEXT: dict[str, JobApplyTextTable] = {
 # as open.
 JOB_APPLY_EN_US = _JOB_APPLY_TEXT["en-US"]
 
+
+@dataclass(frozen=True)
+class JobSaveTextTable:
+    """Visible-text policy for reading and using a job posting's Save control."""
+
+    # The whole visible text of the posting's Save button, before and after
+    # the job is saved. The button carries no icon, no pressed state and no
+    # other attribute telling the two apart, and its aria-label is a sentence
+    # in the account's language, so the text is the only signal.
+    save_label: str
+    saved_label: str
+    # The values of `document.documentElement.lang` the labels hold for. A
+    # page in any other language is refused before a button is marked, since
+    # the button is found by its text alone.
+    page_languages: tuple[str, ...]
+    # Taken from `JobApplyTextTable`, for the same reasons it takes the
+    # heading from `JobPostingTextTable`: the control is read above the
+    # description only, and an applied or closed posting, which shows no Save
+    # control, is told apart from one whose control did not render.
+    description_headings: tuple[str, ...]
+    closed_lines: tuple[str, ...]
+    applied_pattern: re.Pattern[str]
+
+
+_JOB_SAVE_TEXT: dict[str, JobSaveTextTable] = {
+    "en-US": JobSaveTextTable(
+        save_label="Save",
+        saved_label="Saved",
+        page_languages=("en", "en-US"),
+        description_headings=JOB_APPLY_EN_US.description_headings,
+        closed_lines=JOB_APPLY_EN_US.closed_lines,
+        applied_pattern=JOB_APPLY_EN_US.applied_pattern,
+    ),
+}
+
+# Same locale contract as `DETAIL_CAPTURE_EN_US`. The Save label was measured on
+# 2026-12-01 on a redesigned posting: one `<button>` above the description
+# whose text is "Save" and whose aria-label is "Save the job". The "More jobs"
+# cards below the description carry no Save control. The page's `lang` read
+# "en".
+JOB_SAVE_EN_US = _JOB_SAVE_TEXT["en-US"]
+
 # Patterns that mark the start of LinkedIn page chrome (sidebar/footer).
 # Everything from the earliest match onwards is stripped.
 _NOISE_MARKERS: list[re.Pattern[str]] = [
@@ -251,6 +293,32 @@ _MESSAGING_CHROME_STRINGS: dict[str, _MessagingChromeTable] = {
         ),
     ),
 }
+
+
+@dataclass(frozen=True)
+class ConversationActionTextTable:
+    """Visible-text policy for acting on an opened conversation thread."""
+
+    # Start of the accessible name of a thread's options button, followed by
+    # the participants. The line the chrome table pins the thread header on;
+    # each sidebar row carries one too.
+    options_prefix: str
+    # Whole visible text of the options menu item that archives the thread,
+    # measured on 2026-10-15 on an inbox thread. The menu does not say whether
+    # the thread is archived: an archived thread opened by its URL offers
+    # Archive too, so the folder is read from LinkedIn's data instead.
+    archive_item: str
+
+
+_CONVERSATION_ACTION_TEXT: dict[str, ConversationActionTextTable] = {
+    "en-US": ConversationActionTextTable(
+        options_prefix=_MESSAGING_CHROME_STRINGS["en"].thread_header_prefix,
+        archive_item="Archive",
+    ),
+}
+
+# Same locale contract as `DETAIL_CAPTURE_EN_US`.
+CONVERSATION_ACTIONS_EN_US = _CONVERSATION_ACTION_TEXT["en-US"]
 
 
 def strip_conversation_chrome(text: str, locale: str = "en") -> str:
@@ -370,6 +438,11 @@ class JobSearchTextTable:
     # A sponsored card's own line. The detail pane says "Promoted by hirer",
     # which a whole-line match leaves alone.
     promoted_label: str
+    # The line the redesigned search puts between its matches and the
+    # related postings it pads the list with. It has no no-match page: a
+    # search matching nothing opens with this line under the promoted cards,
+    # and the cards after it are then all the page holds.
+    inexact_notices: tuple[str, ...]
 
     def shows_no_match(self, text: str) -> bool:
         """Whether a search page's text opens with a no-match heading.
@@ -379,6 +452,16 @@ class JobSearchTextTable:
         """
         first = next((line.strip() for line in text.splitlines() if line.strip()), "")
         return first in self.no_match_headings
+
+    def inexact_notice(self, text: str) -> str | None:
+        """The notice line ending a page's matches, if the text holds one.
+
+        A whole line, since a posting's own text could quote it in part.
+        """
+        for line in text.splitlines():
+            if line.strip() in self.inexact_notices:
+                return line.strip()
+        return None
 
     def result_count(self, text: str) -> tuple[int, bool] | None:
         """The advertised number of results, and whether it is exact.
@@ -405,6 +488,10 @@ _JOB_SEARCH_TEXT: dict[str, JobSearchTextTable] = {
             r"(?P<count>[0-9]{1,3}(?:,[0-9]{3})*)(?P<plus>\+)? results?"
         ),
         promoted_label="Promoted",
+        inexact_notices=(
+            "We found more results related to your search that may not be "
+            "exact matches, but could still be a great fit.",
+        ),
     ),
 }
 

@@ -16,6 +16,7 @@ import pytest
 from linkedin_mcp_server.linkedin.contracts import FilterValidationError
 from linkedin_mcp_server.linkedin.search_urls import (
     CONTENT_DATE_POSTED_MAP,
+    CONTENT_TYPE_MAP,
     EXPERIENCE_LEVEL_MAP,
     JOB_DATE_POSTED_MAP,
     JOB_TYPE_MAP,
@@ -116,6 +117,125 @@ class TestFilterTables:
         }
 
 
+class TestBuildContentSearchUrlContentType:
+    def test_every_content_type_maps_to_the_token_linkedin_writes(self):
+        # Read off the live "Content type" menu: the Images option writes
+        # "photos" and Job posts writes "jobs", so the labels are not the
+        # tokens and each pairing is a measurement.
+        assert CONTENT_TYPE_MAP == {
+            "videos": "videos",
+            "images": "photos",
+            "job_posts": "jobs",
+            "live_videos": "liveVideos",
+            "documents": "documents",
+        }
+
+    def test_content_type_follows_date_posted(self):
+        assert build_content_search_url(
+            "robotics", date_posted="past-week", content_type="documents"
+        ) == (
+            f"{CONTENT}keywords=robotics&origin=FACETED_SEARCH"
+            "&datePosted=%5B%22past-week%22%5D&contentType=%5B%22documents%22%5D"
+        )
+
+    @pytest.mark.parametrize(("content_type", "token"), list(CONTENT_TYPE_MAP.items()))
+    def test_content_type_alone(self, content_type: str, token: str):
+        assert build_content_search_url("robotics", content_type=content_type) == (
+            f"{CONTENT}keywords=robotics&origin=FACETED_SEARCH"
+            f"&contentType=%5B%22{token}%22%5D"
+        )
+
+    def test_padded_content_type_is_trimmed_before_lookup(self):
+        assert build_content_search_url("robotics", content_type=" documents ") == (
+            f"{CONTENT}keywords=robotics&origin=FACETED_SEARCH"
+            "&contentType=%5B%22documents%22%5D"
+        )
+
+    @pytest.mark.parametrize("content_type", [None, "", "   "])
+    def test_absent_content_type_omits_the_facet(self, content_type):
+        assert "contentType" not in build_content_search_url(
+            "robotics", content_type=content_type
+        )
+
+    @pytest.mark.parametrize(
+        "content_type", ["articles", "photos", "jobs", "Documents", "pdf"]
+    )
+    def test_unknown_content_type_is_refused_rather_than_passed_through(
+        self, content_type: str
+    ):
+        # LinkedIn has no Articles option, and the raw tokens are not accepted
+        # as input either: one public spelling per option keeps the schema
+        # honest about what the menu offers.
+        with pytest.raises(FilterValidationError) as error:
+            build_content_search_url("robotics", content_type=content_type)
+
+        assert repr(content_type) in str(error.value)
+        assert "documents" in str(error.value)
+
+
+class TestBuildContentSearchUrlSort:
+    @pytest.mark.parametrize(
+        ("sort_by", "token"),
+        [
+            ("date", "date_posted"),
+            ("relevance", "relevance"),
+            (" date ", "date_posted"),
+        ],
+    )
+    def test_sort_uses_the_content_json_facet_not_the_jobs_sort_code(
+        self, sort_by, token
+    ):
+        query = parse_qs(
+            urlparse(build_content_search_url("SRE", sort_by=sort_by)).query
+        )
+        assert query == {
+            "keywords": ["SRE"],
+            "origin": ["FACETED_SEARCH"],
+            "sortBy": [f'["{token}"]'],
+        }
+
+    @pytest.mark.parametrize("sort_by", [None, "", " \t\n"])
+    def test_absent_sort_preserves_the_legacy_url_byte_for_byte(self, sort_by):
+        assert build_content_search_url(
+            "C++", "past-week", "documents", sort_by=sort_by
+        ) == (
+            f"{CONTENT}keywords=C%2B%2B&origin=FACETED_SEARCH"
+            "&datePosted=%5B%22past-week%22%5D&contentType=%5B%22documents%22%5D"
+        )
+
+    def test_sort_combines_with_escaped_keywords_and_existing_positional_filters(self):
+        query = parse_qs(
+            urlparse(
+                build_content_search_url(
+                    "C++ & SRE=freelance à Paris", "past_week", "images", "date"
+                )
+            ).query
+        )
+        assert query == {
+            "keywords": ["C++ & SRE=freelance à Paris"],
+            "origin": ["FACETED_SEARCH"],
+            "datePosted": ['["past-week"]'],
+            "contentType": ['["photos"]'],
+            "sortBy": ['["date_posted"]'],
+        }
+
+    @pytest.mark.parametrize(
+        "sort_by",
+        [
+            "latest",
+            "date_posted",
+            "DD",
+            "R",
+            "DATE",
+            " date posted ",
+            '["date_posted"]',
+        ],
+    )
+    def test_unknown_nonblank_sort_is_refused(self, sort_by):
+        with pytest.raises(FilterValidationError, match="Invalid sort_by"):
+            build_content_search_url("SRE", sort_by=sort_by)
+
+
 class TestBuildJobSearchUrl:
     def test_keywords_only(self):
         assert build_job_search_url("python developer") == (
@@ -136,7 +256,7 @@ class TestBuildJobSearchUrl:
             sort_by="date",
         ) == (
             f"{JOBS}keywords=python&location=Berlin&f_TPR=r604800&f_JT=F"
-            "&f_E=2,4&f_WT=2&f_EA=true&sortBy=DD"
+            "&f_E=2,4&f_WT=2&f_AL=true&sortBy=DD"
         )
 
     @pytest.mark.parametrize("keywords,encoded", ENCODED_KEYWORDS)
@@ -264,13 +384,13 @@ class TestBuildJobSearchUrl:
         assert parse_qs(urlparse(url).query)["f_WT"] == ["C++"]
 
     def test_a_facet_token_cannot_inject_an_easy_apply_parameter(self):
-        url = build_job_search_url("python", job_type="x&f_EA=true", easy_apply=True)
+        url = build_job_search_url("python", job_type="x&f_AL=true", easy_apply=True)
 
-        assert url == f"{JOBS}keywords=python&f_JT=x%26f_EA%3Dtrue&f_EA=true"
+        assert url == f"{JOBS}keywords=python&f_JT=x%26f_AL%3Dtrue&f_AL=true"
         assert parse_qs(urlparse(url).query) == {
             "keywords": ["python"],
-            "f_JT": ["x&f_EA=true"],
-            "f_EA": ["true"],
+            "f_JT": ["x&f_AL=true"],
+            "f_AL": ["true"],
         }
 
     def test_mixed_work_types_keep_token_order_and_literal_commas(self):
@@ -321,8 +441,10 @@ class TestBuildJobSearchUrl:
         )
 
     def test_easy_apply_true_adds_the_flag(self):
+        # f_AL, never f_EA: f_EA is LinkedIn's "Under 10 applicants" filter,
+        # and a search sent with it is kept, so nothing downstream would notice.
         assert build_job_search_url("python", easy_apply=True) == (
-            f"{JOBS}keywords=python&f_EA=true"
+            f"{JOBS}keywords=python&f_AL=true"
         )
 
     def test_easy_apply_false_omits_the_flag(self):
@@ -350,6 +472,9 @@ class TestBuildJobSearchUrl:
         )
 
 
+PROFILE_ID = "ACoAADdZSNYBiaacxEw6je-wVIKjGkKp-it0gD8"
+
+
 class TestBuildPeopleSearchUrl:
     def test_keywords_only(self):
         assert build_people_search_url("recruiter") == f"{PEOPLE}keywords=recruiter"
@@ -357,11 +482,11 @@ class TestBuildPeopleSearchUrl:
     def test_every_parameter_keeps_its_recorded_position(self):
         assert build_people_search_url(
             "engineer",
-            location="Seattle",
+            location="103644278",
             network=["F"],
             current_company="1115",
         ) == (
-            f"{PEOPLE}keywords=engineer&location=Seattle"
+            f"{PEOPLE}keywords=engineer&geoUrn=%5B%22103644278%22%5D"
             "&network=%5B%22F%22%5D&currentCompany=%5B%221115%22%5D"
         )
 
@@ -450,9 +575,88 @@ class TestBuildPeopleSearchUrl:
             f"{PEOPLE}keywords=engineer"
         )
 
-    def test_location_is_percent_encoded(self):
-        assert build_people_search_url("engineer", location="São Paulo") == (
-            f"{PEOPLE}keywords=engineer&location=S%C3%A3o+Paulo"
+    def test_numeric_location_becomes_a_geo_urn_facet(self):
+        assert build_people_search_url("engineer", location="103644278") == (
+            f"{PEOPLE}keywords=engineer&geoUrn=%5B%22103644278%22%5D"
+        )
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "Seattle",
+            "São Paulo",
+            "Remote",
+            "103644278 ",
+            " 103644278",
+            "103 644278",
+            "+103644278",
+            "-103644278",
+            "103644278.0",
+            "urn:li:fsd_geo:103644278",
+            # ASCII decimal only, for the same reason currentCompany is:
+            # str.isdigit() accepts Arabic-Indic digits and LinkedIn's URN
+            # ids are never written in them.
+            "١٠٣٦٤٤٢٧٨",
+        ],
+    )
+    def test_non_numeric_location_is_refused(self, value: str):
+        with pytest.raises(FilterValidationError) as error:
+            build_people_search_url("engineer", location=value)
+
+        assert repr(value) in str(error.value)
+        assert "numeric LinkedIn geo URN id" in str(error.value)
+
+    def test_empty_location_is_omitted_rather_than_refused(self):
+        assert build_people_search_url("engineer", location="") == (
+            f"{PEOPLE}keywords=engineer"
+        )
+
+    def test_absent_location_is_omitted(self):
+        assert build_people_search_url("engineer", location=None) == (
+            f"{PEOPLE}keywords=engineer"
+        )
+
+    def test_location_is_refused_before_a_company_urn_is_looked_at(self):
+        # Same ordering contract the network check already has: the first
+        # wrong filter is the one named back to the caller.
+        with pytest.raises(FilterValidationError, match="numeric LinkedIn geo URN"):
+            build_people_search_url(
+                "engineer", location="Berlin", current_company="SAP"
+            )
+
+    def test_profile_id_connection_of_becomes_a_json_facet(self):
+        assert build_people_search_url("", network=["F"], connection_of=PROFILE_ID) == (
+            f"{PEOPLE}keywords=&network=%5B%22F%22%5D"
+            f"&connectionOf=%5B%22{PROFILE_ID}%22%5D"
+        )
+
+    def test_full_profile_urn_is_reduced_to_the_id(self):
+        assert build_people_search_url(
+            "", connection_of=f"urn:li:fsd_profile:{PROFILE_ID}"
+        ) == (f"{PEOPLE}keywords=&connectionOf=%5B%22{PROFILE_ID}%22%5D")
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            # A vanity name: LinkedIn drops it and returns unfiltered results.
+            "williamhgates",
+            "/in/williamhgates/",
+            f"https://www.linkedin.com/in/{PROFILE_ID}/",
+            f" {PROFILE_ID}",
+            "urn:li:fsd_profile:",
+            "urn:li:company:1115",
+        ],
+    )
+    def test_non_profile_id_connection_of_is_refused(self, value: str):
+        with pytest.raises(FilterValidationError) as error:
+            build_people_search_url("", connection_of=value)
+
+        assert repr(value) in str(error.value)
+        assert "LinkedIn profile id" in str(error.value)
+
+    def test_empty_connection_of_is_omitted_rather_than_refused(self):
+        assert build_people_search_url("engineer", connection_of="") == (
+            f"{PEOPLE}keywords=engineer"
         )
 
     def test_network_is_refused_before_a_company_urn_is_looked_at(self):

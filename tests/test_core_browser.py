@@ -4,13 +4,17 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import threading
+from pathlib import Path
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from hypothesis import given, strategies as st
 
 from linkedin_mcp_server.core.browser import BrowserManager
 from linkedin_mcp_server.core.exceptions import NetworkError
@@ -237,8 +241,8 @@ class TestTheWindowlessLaunchEndToEnd:
     alone. This one runs the launch through and reads what came out.
     """
 
+    @staticmethod
     def _fake_playwright(
-        self,
         recorder: dict,
         *,
         refuse_headed: bool = False,
@@ -253,6 +257,10 @@ class TestTheWindowlessLaunchEndToEnd:
             def __init__(self, url: str):
                 self.url = url
                 self.closed = False
+                self.listeners: list[tuple[str, object]] = []
+
+            def on(self, event, handler):
+                self.listeners.append((event, handler))
 
             async def close(self):
                 self.closed = True
@@ -353,6 +361,33 @@ class TestTheWindowlessLaunchEndToEnd:
         # The startup page went, and only once the hidden one existed.
         assert pages[0].closed is True
         assert recorder["hidden_present_at_close"] is True
+
+    async def test_the_working_page_is_watched_for_throttling(self, tmp_path):
+        """The recorder has to land on the page that navigates.
+
+        Installed on the startup page instead, it would record nothing at all
+        on a windowless launch, and the 429 that explains a failed call would
+        go unseen exactly where it is hardest to diagnose.
+        """
+        recorder: dict = {}
+        start, pages = self._fake_playwright(recorder)
+        manager = BrowserManager(user_data_dir=tmp_path / "p", headless=True)
+
+        with mock.patch(
+            "linkedin_mcp_server.core.browser.hidden_target_is_supported",
+            return_value=True,
+        ):
+            with mock.patch(
+                "linkedin_mcp_server.core.browser.async_playwright"
+            ) as playwright:
+                playwright.return_value.start = start
+                await manager.start()
+
+        hidden = [page for page in pages if page.url.startswith("about:blank#")]
+        assert len(hidden) == 1
+        assert manager.page is hidden[0]
+        events = [event for event, _ in hidden[0].listeners]
+        assert {"request", "response"} <= set(events)
 
     async def test_detached_groups_are_retained_before_page_setup(
         self, tmp_path, monkeypatch
@@ -551,7 +586,7 @@ class TestTheHeadlessFallbackWaitsForTheFirstLaunchToGo:
     from an ordinary headed refusal on a Mac with no window server.
     """
 
-    _fake_playwright = TestTheWindowlessLaunchEndToEnd._fake_playwright
+    _fake_playwright = staticmethod(TestTheWindowlessLaunchEndToEnd._fake_playwright)
 
     @staticmethod
     def _drain(recorder: dict, monkeypatch, *, proves: bool) -> None:
@@ -760,6 +795,7 @@ def _make_cookie(
 def _make_browser_manager(tmp_path) -> tuple[BrowserManager, MagicMock]:
     browser = BrowserManager(user_data_dir=tmp_path / "profile")
     context = MagicMock()
+    context.cookies = AsyncMock()
     context.clear_cookies = AsyncMock()
     context.add_cookies = AsyncMock()
     context.storage_state = AsyncMock()
@@ -915,6 +951,272 @@ async def test_import_cookies_preserves_existing_cookies(tmp_path):
     # Only the imported names are replaced; nothing wipes the whole jar.
     assert _cleared_names(context) == {"li_at", "JSESSIONID"}
     context.add_cookies.assert_awaited_once()
+
+
+type _Cookie = dict[str, str | bool | int]
+type _CookieKey = tuple[str | bool | int, str | bool | int, str | bool | int]
+
+_IMPORTED_NAMES = ("li_at", "JSESSIONID", "bcookie", "bscookie", "lidc")
+_OTHER_NAMES = ("timezone", "__cf_bm", "theme", "session")
+_LINKEDIN_DOMAINS = (
+    "linkedin.com",
+    ".linkedin.com",
+    "www.linkedin.com",
+    ".www.linkedin.com",
+    "jobs.linkedin.com",
+    ".jobs.linkedin.com",
+    "a.b.linkedin.com",
+    ".a.b.linkedin.com",
+)
+_FOREIGN_DOMAINS = (
+    "example.com",
+    ".example.com",
+    "notlinkedin.com",
+    ".notlinkedin.com",
+    "linkedin.com.evil.test",
+    ".linkedin.com.evil.test",
+    "linkedinXcom",
+    ".linkedinXcom",
+)
+
+
+def _on_linkedin(cookie: _Cookie) -> bool:
+    host = str(cookie["domain"]).removeprefix(".")
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
+
+
+def _imported_domain(cookie: _Cookie) -> str | bool | int:
+    domain = cookie["domain"]
+    return (
+        ".linkedin.com"
+        if domain in ("www.linkedin.com", ".www.linkedin.com")
+        else domain
+    )
+
+
+def _cookie_key(cookie: _Cookie) -> _CookieKey:
+    return cookie["name"], cookie["domain"], cookie["path"]
+
+
+class _CookieJar:
+    def __init__(self, cookies: list[_Cookie]) -> None:
+        self.jar = {_cookie_key(cookie): dict(cookie) for cookie in cookies}
+
+    async def add_cookies(self, cookies: list[_Cookie]) -> None:
+        for cookie in cookies:
+            self.jar[_cookie_key(cookie)] = dict(cookie)
+
+    async def clear_cookies(
+        self,
+        *,
+        name: str | re.Pattern[str] | None = None,
+        domain: str | re.Pattern[str] | None = None,
+        path: str | re.Pattern[str] | None = None,
+    ) -> None:
+        def matches(
+            value: str | bool | int, selector: str | re.Pattern[str] | None
+        ) -> bool:
+            if selector is None:
+                return True
+            if isinstance(selector, re.Pattern):
+                return selector.search(str(value)) is not None
+            return value == selector
+
+        self.jar = {
+            key: cookie
+            for key, cookie in self.jar.items()
+            if not (
+                matches(cookie["name"], name)
+                and matches(cookie["domain"], domain)
+                and matches(cookie["path"], path)
+            )
+        }
+
+
+@st.composite
+def _cookies(
+    draw: st.DrawFn, names: tuple[str, ...], domains: tuple[str, ...], source: str
+) -> _Cookie:
+    return {
+        "name": draw(st.sampled_from(names)),
+        "value": source + draw(st.text(alphabet="abc012", max_size=5)),
+        "domain": draw(st.sampled_from(domains)),
+        "path": draw(st.sampled_from(["/", "/feed/", "/jobs/"])),
+        "expires": -1,
+        "httpOnly": draw(st.booleans()),
+        "secure": draw(st.booleans()),
+        "sameSite": draw(st.sampled_from(["Lax", "Strict"])),
+    }
+
+
+@st.composite
+def _jars_and_imports(draw: st.DrawFn) -> tuple[list[_Cookie], list[_Cookie]]:
+    existing = draw(
+        st.lists(
+            _cookies(
+                _IMPORTED_NAMES + _OTHER_NAMES,
+                _LINKEDIN_DOMAINS + _FOREIGN_DOMAINS,
+                "old:",
+            ),
+            max_size=24,
+            unique_by=_cookie_key,
+        )
+    )
+    imported = [draw(_cookies(("li_at",), _LINKEDIN_DOMAINS, "new:"))]
+    imported += draw(
+        st.lists(
+            _cookies(_IMPORTED_NAMES[1:], _LINKEDIN_DOMAINS, "new:"),
+            max_size=4,
+            unique_by=lambda cookie: cookie["name"],
+        )
+    )
+    return existing, imported
+
+
+@given(case=_jars_and_imports())
+def test_an_import_leaves_one_linkedin_cookie_per_imported_name(
+    case: tuple[list[_Cookie], list[_Cookie]],
+) -> None:
+    existing, imported = case
+    jar = _CookieJar(existing)
+
+    async def import_into_the_jar(root: Path) -> bool:
+        browser = BrowserManager(user_data_dir=root / "profile")
+        cookie_path = root / "cookies.json"
+        cookie_path.write_text(json.dumps(imported))
+        with mock.patch.object(browser, "_context", jar):
+            return await browser.import_cookies(cookie_path, preset_name="auth_minimal")
+
+    with tempfile.TemporaryDirectory() as root:
+        imported_ok = asyncio.run(import_into_the_jar(Path(root)))
+    after = list(jar.jar.values())
+
+    assert imported_ok is True
+    for source in imported:
+        kept = [c for c in after if _on_linkedin(c) and c["name"] == source["name"]]
+        assert len(kept) == 1, (source["name"], kept)
+        assert kept[0] == {**source, "domain": _imported_domain(source)}
+    assert {_cookie_key(c): c for c in after if not _on_linkedin(c)} == {
+        _cookie_key(c): c for c in existing if not _on_linkedin(c)
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cookies",
+    [
+        [_make_cookie("JSESSIONID")],
+        [_make_cookie("li_at", ""), _make_cookie("JSESSIONID")],
+        [_make_cookie("li_at", "   "), _make_cookie("JSESSIONID")],
+        [_make_cookie("li_at", "wrong-domain", domain=".notlinkedin.com")],
+    ],
+    ids=["missing-li-at", "empty-li-at", "blank-li-at", "wrong-domain-li-at"],
+)
+async def test_export_cookies_rejects_unusable_session(
+    tmp_path, cookies: list[dict[str, str]], caplog
+):
+    browser, context = _make_browser_manager(tmp_path)
+    context.cookies.return_value = cookies
+    cookie_path = tmp_path / "cookies.json"
+    cookie_path.write_text("last-known-good")
+
+    exported = await browser.export_cookies(cookie_path)
+
+    assert exported is False
+    assert cookie_path.read_text() == "last-known-good"
+    assert "li_at is missing or empty" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_export_cookies_writes_usable_linkedin_session(tmp_path):
+    browser, context = _make_browser_manager(tmp_path)
+    context.cookies.return_value = [
+        _make_cookie("li_at", "session-token", domain=".www.linkedin.com"),
+        _make_cookie("JSESSIONID"),
+        _make_cookie("unrelated", domain=".example.com"),
+    ]
+    cookie_path = tmp_path / "cookies.json"
+
+    exported = await browser.export_cookies(cookie_path)
+
+    assert exported is True
+    assert json.loads(cookie_path.read_text()) == [
+        _make_cookie("li_at", "session-token"),
+        _make_cookie("JSESSIONID"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_first", [True, False])
+async def test_export_cookies_drops_empty_duplicate_li_at(tmp_path, valid_first):
+    browser, context = _make_browser_manager(tmp_path)
+    valid = _make_cookie("li_at", "session-token")
+    empty = _make_cookie("li_at", "", domain=".www.linkedin.com")
+    context.cookies.return_value = [valid, empty] if valid_first else [empty, valid]
+    cookie_path = tmp_path / "cookies.json"
+
+    exported = await browser.export_cookies(cookie_path)
+
+    assert exported is True
+    assert json.loads(cookie_path.read_text()) == [valid]
+
+
+@pytest.mark.asyncio
+async def test_export_cookies_preserves_partitioned_cookie_identity(tmp_path):
+    browser, context = _make_browser_manager(tmp_path)
+    partitioned = {
+        **_make_cookie("bcookie", "partitioned"),
+        "partitionKey": "https://example.com",
+        "_crHasCrossSiteAncestor": True,
+    }
+    same_site = {**partitioned, "value": "same-site", "_crHasCrossSiteAncestor": False}
+    context.cookies.return_value = [
+        _make_cookie("li_at", "session-token"),
+        _make_cookie("bcookie", "unpartitioned"),
+        partitioned,
+        same_site,
+    ]
+    cookie_path = tmp_path / "cookies.json"
+
+    exported = await browser.export_cookies(cookie_path)
+
+    assert exported is True
+    assert json.loads(cookie_path.read_text()) == [
+        _make_cookie("li_at", "session-token"),
+        _make_cookie("bcookie", "unpartitioned"),
+        partitioned,
+        same_site,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["", "   "], ids=["empty", "blank"])
+async def test_import_cookies_rejects_empty_li_at(tmp_path, value, caplog):
+    browser, context = _make_browser_manager(tmp_path)
+    cookie_path = tmp_path / "cookies.json"
+    cookie_path.write_text(
+        json.dumps([_make_cookie("li_at", value), _make_cookie("JSESSIONID")])
+    )
+
+    imported = await browser.import_cookies(cookie_path)
+
+    assert imported is False
+    context.add_cookies.assert_not_awaited()
+    assert "No non-empty li_at cookie found" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_import_cookies_ignores_non_linkedin_li_at(tmp_path):
+    browser, context = _make_browser_manager(tmp_path)
+    cookie_path = tmp_path / "cookies.json"
+    cookie_path.write_text(
+        json.dumps([_make_cookie("li_at", "wrong", domain=".notlinkedin.com")])
+    )
+
+    imported = await browser.import_cookies(cookie_path)
+
+    assert imported is False
+    context.add_cookies.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1327,6 +1629,36 @@ class TestStartingAgainAfterAClose:
             assert await manager.close() is True
 
     @pytest.mark.asyncio
+    async def test_a_renderer_crash_marks_only_its_own_launch(
+        self, tmp_path, monkeypatch
+    ):
+        """The page stays open after a crash; only its event can say so."""
+        manager, record, start_driver = self._wired(tmp_path, monkeypatch)
+
+        with self._driving(start_driver):
+            await manager.start()
+            page = record["contexts"][0].pages[0]
+            assert manager.page_crashed is False
+            crash = next(
+                call.args[1]
+                for call in page.on.call_args_list
+                if call.args[0] == "crash"
+            )
+            crash(page)
+            assert manager.page_crashed is True
+            assert await manager.close() is True
+
+            await manager.start()
+            assert manager.page_crashed is False
+            # A late event from the previous page cannot retire the new one.
+            crash(page)
+            assert manager.page_crashed is False
+            current_page = manager.page
+            crash(current_page)
+            assert manager.page_crashed is True
+            assert await manager.close() is True
+
+    @pytest.mark.asyncio
     async def test_a_close_that_never_launched_still_permits_a_start(
         self, tmp_path, monkeypatch
     ):
@@ -1520,6 +1852,69 @@ class TestRegistrationStaysOffTheLoop:
             release.set()
 
         assert events == ["released", "registered", "drained"]
+        assert manager.close_confirmed is True
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_during_failed_start_cleanup_stays_a_cancel(
+        self, tmp_path, monkeypatch
+    ):
+        manager = BrowserManager(user_data_dir=tmp_path / "profile", headless=True)
+        entered, release, events = self._stalled(monkeypatch)
+        monkeypatch.setattr(
+            "linkedin_mcp_server.core.browser.drain_browser_process_marker",
+            lambda _marker, *, containment=None: True,
+        )
+
+        async def refuse_to_start():
+            raise RuntimeError("driver did not start")
+
+        monkeypatch.setattr(manager, "_start_contained_driver", refuse_to_start)
+
+        try:
+            starting = asyncio.ensure_future(manager.start())
+            await asyncio.to_thread(entered.wait, 2.0)
+            starting.cancel()
+            await asyncio.wait({starting}, timeout=0.2)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await starting
+        finally:
+            release.set()
+
+        assert events == ["released"]
+        assert manager.close_confirmed is True
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_during_failed_start_close_stays_a_cancel(
+        self, tmp_path, monkeypatch
+    ):
+        manager = BrowserManager(user_data_dir=tmp_path / "profile", headless=True)
+        monkeypatch.setattr(
+            "linkedin_mcp_server.core.browser.remember_detached_process_groups",
+            lambda _marker: None,
+        )
+        closing = asyncio.Event()
+        release = asyncio.Event()
+
+        async def refuse_to_start():
+            raise RuntimeError("driver did not start")
+
+        async def slow_close() -> bool:
+            closing.set()
+            await release.wait()
+            return True
+
+        monkeypatch.setattr(manager, "_start_contained_driver", refuse_to_start)
+        monkeypatch.setattr(manager, "close", slow_close)
+
+        starting = asyncio.ensure_future(manager.start())
+        await asyncio.wait_for(closing.wait(), 2.0)
+        starting.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+
         assert manager.close_confirmed is True
 
 

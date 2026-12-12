@@ -11,7 +11,11 @@ import pytest
 from patchright.async_api import Error as PatchrightError
 from patchright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from linkedin_mcp_server.core.exceptions import AuthenticationError
+from linkedin_mcp_server.core.exceptions import (
+    AuthenticationError,
+    InvalidAnswerError,
+    LinkedInOperationError,
+)
 from linkedin_mcp_server.linkedin import jobs as jobs_module
 from linkedin_mcp_server.linkedin.capture import (
     CaptureMode,
@@ -24,15 +28,19 @@ from linkedin_mcp_server.linkedin.contracts import (
     ExtractedSection,
 )
 from linkedin_mcp_server.linkedin.job_pages import (
+    EasyApplyDraftLeftError,
+    EasyApplyFormRead,
+    EasyApplySubmitRead,
     JobApplyRead,
     JobPageCapture,
     JobPageReader,
 )
+from linkedin_mcp_server.linkedin.job_policy import easy_apply_draft_section_error
 from linkedin_mcp_server.linkedin.jobs import JobReader
 from linkedin_mcp_server.linkedin.link_metadata import Reference
 from linkedin_mcp_server.linkedin.navigation import PageNavigator
 from linkedin_mcp_server.linkedin.session import PageSession
-from linkedin_mcp_server.linkedin.text import JOB_APPLY_EN_US
+from linkedin_mcp_server.linkedin.text import JOB_APPLY_EN_US, JOB_SAVE_EN_US
 from linkedin.support.navigation import navigate
 
 
@@ -289,6 +297,206 @@ class TestGetJobApplyUrl:
         with self._reading(reader, side_effect=AuthenticationError("expired")):
             with pytest.raises(AuthenticationError):
                 await reader.get_job_apply_url("12345")
+
+
+class TestGetEasyApplyForm:
+    URL = "https://www.linkedin.com/jobs/view/12345/"
+    STEP = {
+        "heading": "Contact info",
+        "progress": 0,
+        "fields": [{"label": "First name", "type": "text", "required": True}],
+    }
+
+    @staticmethod
+    def _reading(reader, **kwargs):
+        return patch.object(
+            reader._pages, "read_easy_apply_form", new_callable=AsyncMock, **kwargs
+        )
+
+    async def test_an_easy_apply_posting_answers_with_its_steps(self, mock_page):
+        reader = _reader(mock_page)
+        read = EasyApplyFormRead("easy_apply", (self.STEP,), complete=False)
+        with self._reading(reader, return_value=read) as read_form:
+            result = await reader.get_easy_apply_form("12345")
+
+        read_form.assert_awaited_once_with(self.URL, "12345", JOB_APPLY_EN_US)
+        assert result == {
+            "url": self.URL,
+            "apply": {"type": "easy_apply"},
+            "form": {"steps": [self.STEP], "complete": False},
+        }
+
+    async def test_any_other_posting_carries_its_type_alone(self, mock_page):
+        reader = _reader(mock_page)
+        with self._reading(reader, return_value=EasyApplyFormRead("closed")):
+            result = await reader.get_easy_apply_form("12345")
+
+        assert result == {"url": self.URL, "apply": {"type": "closed"}}
+
+    async def test_a_draft_left_behind_is_reported_beside_the_form(self, mock_page):
+        reader = _reader(mock_page)
+        read = EasyApplyFormRead("easy_apply", (self.STEP,), True, discarded=False)
+        with self._reading(reader, return_value=read):
+            result = await reader.get_easy_apply_form("12345")
+
+        assert result["form"]["steps"] == [self.STEP]
+        assert result["section_errors"]["form"]["error_type"] == "easy_apply_draft_left"
+
+    async def test_a_failed_read_is_a_section_error_and_no_form(self, mock_page):
+        reader = _reader(mock_page)
+        with self._reading(reader, side_effect=RuntimeError("dialog did not open")):
+            result = await reader.get_easy_apply_form("12345")
+
+        assert "form" not in result and "apply" not in result
+        assert "form" in result["section_errors"]
+
+    async def test_a_failed_read_that_leaves_a_draft_says_so(self, mock_page):
+        reader = _reader(mock_page)
+        error = EasyApplyDraftLeftError("draft left")
+        error.__cause__ = RuntimeError("dialog closed while it was read")
+        with self._reading(reader, side_effect=error):
+            result = await reader.get_easy_apply_form("12345")
+
+        assert "form" not in result and "apply" not in result
+        assert result["section_errors"] == {"form": easy_apply_draft_section_error()}
+
+    async def test_an_expired_session_reaches_the_relogin_path(self, mock_page):
+        reader = _reader(mock_page)
+        with self._reading(reader, side_effect=AuthenticationError("expired")):
+            with pytest.raises(AuthenticationError):
+                await reader.get_easy_apply_form("12345")
+
+
+class TestSubmitEasyApply:
+    URL = "https://www.linkedin.com/jobs/view/12345/"
+    STEP = {
+        "heading": "Contact info",
+        "progress": 0,
+        "fields": [
+            {"label": "First name", "type": "text", "required": True, "value": "Noor"}
+        ],
+    }
+    ANSWERS = {"First name": "Noor"}
+
+    @staticmethod
+    def _walking(reader, **kwargs):
+        return patch.object(
+            reader._pages, "submit_easy_apply", new_callable=AsyncMock, **kwargs
+        )
+
+    async def test_a_sent_application_carries_what_linkedin_showed(self, mock_page):
+        reader = _reader(mock_page)
+        read = EasyApplySubmitRead(
+            "easy_apply",
+            (self.STEP,),
+            complete=True,
+            submitted=True,
+            follow=False,
+            confirmation="Your application was sent",
+        )
+        with self._walking(reader, return_value=read) as walk:
+            result = await reader.submit_easy_apply(
+                "12345", self.ANSWERS, confirm_submit=True
+            )
+
+        walk.assert_awaited_once_with(
+            self.URL,
+            "12345",
+            JOB_APPLY_EN_US,
+            self.ANSWERS,
+            confirm_submit=True,
+            follow_company=False,
+        )
+        assert result == {
+            "url": self.URL,
+            "apply": {"type": "easy_apply"},
+            "submitted": True,
+            "form": {"steps": [self.STEP], "complete": True},
+            "follow": False,
+            "confirmation": "Your application was sent",
+        }
+
+    async def test_a_submit_neither_surface_narrated_carries_no_confirmation(
+        self, mock_page
+    ):
+        """An empty string is not an account of anything, so it is not offered.
+
+        Absent says the same thing without inviting a caller to read it, and
+        `submitted` is what answers whether the application was sent.
+        """
+        reader = _reader(mock_page)
+        read = EasyApplySubmitRead(
+            "easy_apply", (self.STEP,), complete=True, submitted=True, confirmation=""
+        )
+        with self._walking(reader, return_value=read):
+            result = await reader.submit_easy_apply(
+                "12345", self.ANSWERS, confirm_submit=True
+            )
+
+        assert result["submitted"] is True
+        assert "confirmation" not in result
+
+    async def test_a_rehearsal_answers_with_the_form_it_would_have_sent(
+        self, mock_page
+    ):
+        reader = _reader(mock_page)
+        read = EasyApplySubmitRead("easy_apply", (self.STEP,), complete=True)
+        with self._walking(reader, return_value=read):
+            result = await reader.submit_easy_apply("12345", self.ANSWERS)
+
+        assert result["submitted"] is False
+        assert result["form"] == {"steps": [self.STEP], "complete": True}
+        assert "confirmation" not in result and "follow" not in result
+
+    async def test_a_refused_answer_reaches_the_caller(self, mock_page):
+        reader = _reader(mock_page)
+        refusal = InvalidAnswerError("No option is labelled 'Maybe'.")
+        with self._walking(reader, side_effect=refusal):
+            with pytest.raises(InvalidAnswerError, match="Maybe"):
+                await reader.submit_easy_apply("12345", self.ANSWERS)
+
+    async def test_a_walk_that_failed_is_a_section_error_and_nothing_sent(
+        self, mock_page
+    ):
+        reader = _reader(mock_page)
+        with self._walking(reader, side_effect=RuntimeError("dialog did not open")):
+            result = await reader.submit_easy_apply("12345", self.ANSWERS)
+
+        assert result["submitted"] is False
+        assert "form" not in result and "apply" not in result
+        assert "form" in result["section_errors"]
+
+    async def test_a_failed_walk_that_leaves_a_draft_says_so(self, mock_page):
+        reader = _reader(mock_page)
+        error = EasyApplyDraftLeftError("draft left")
+        error.__cause__ = RuntimeError("The Easy Apply dialog did not open")
+        with self._walking(reader, side_effect=error):
+            result = await reader.submit_easy_apply("12345", self.ANSWERS)
+
+        assert result == {
+            "url": self.URL,
+            "submitted": False,
+            "section_errors": {"form": easy_apply_draft_section_error()},
+        }
+
+    async def test_a_draft_left_behind_is_reported_beside_the_form(self, mock_page):
+        reader = _reader(mock_page)
+        read = EasyApplySubmitRead("easy_apply", (self.STEP,), discarded=False)
+        with self._walking(reader, return_value=read):
+            result = await reader.submit_easy_apply("12345", self.ANSWERS)
+
+        assert result["section_errors"]["form"]["error_type"] == "easy_apply_draft_left"
+
+    async def test_any_other_posting_carries_its_type_alone(self, mock_page):
+        reader = _reader(mock_page)
+        with self._walking(reader, return_value=EasyApplySubmitRead("applied")):
+            result = await reader.submit_easy_apply("12345", self.ANSWERS)
+
+        assert result == {
+            "url": self.URL,
+            "apply": {"type": "applied"},
+            "submitted": False,
+        }
 
 
 class TestSearchJobs:
@@ -710,6 +918,143 @@ class TestSearchJobs:
         # start=30, which is exactly what a stride regression would produce.
         page2 = parse_qs(urlparse(urls_visited[1]).query)
         assert page2["start"] == ["3"]  # page 1 rendered three cards
+        assert result["pagination"] == {
+            "pages_fetched": 2,
+            "next_offset": 5,
+            "reason": "max_pages",
+        }
+
+    async def test_a_search_resumes_from_the_offset_it_is_given(self, mock_page):
+        """`start` takes over where `pagination.next_offset` left off.
+
+        Both pages are asked for by address, the first included: a first
+        page built without the offset serves results the previous call has
+        already returned.
+        """
+        reader = _reader(mock_page)
+        id_pages = iter([["600", "700"], ["800"]])
+        urls_visited: list[str] = []
+
+        navigate_page = self._navigating(
+            mock_page, [extracted("Page 3 text"), extracted("Page 4 text")]
+        )
+
+        async def mock_extract(url, *args, **kwargs):
+            urls_visited.append(url)
+            return await navigate_page(url)
+
+        with (
+            patch.object(
+                reader._pages, "_extract_search_page", side_effect=mock_extract
+            ),
+            patch.object(
+                reader._pages,
+                "_extract_job_ids",
+                new_callable=AsyncMock,
+                side_effect=lambda **kw: next(id_pages),
+            ),
+            patch.object(
+                reader._pages,
+                "_get_total_search_pages",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                "linkedin_mcp_server.linkedin.jobs.asyncio.sleep",
+                new_callable=AsyncMock,
+            ),
+        ):
+            result = await reader.search_jobs("python", max_pages=2, start=50)
+
+        starts = [parse_qs(urlparse(url).query)["start"] for url in urls_visited]
+        assert starts == [["50"], ["52"]]
+        assert result["url"] == urls_visited[0]
+        assert result["job_ids"] == ["600", "700", "800"]
+        assert result["pagination"] == {
+            "pages_fetched": 2,
+            "next_offset": 53,
+            "reason": "max_pages",
+        }
+
+    async def test_a_resumed_search_that_lost_its_offset_stops(self, mock_page):
+        """A first page served without `start` repeats the previous call.
+
+        Its ids are real results of the same search, so nothing else would
+        tell the caller they were already returned.
+        """
+        reader = _reader(mock_page)
+        with (
+            patch.object(
+                reader._pages,
+                "_extract_search_page",
+                side_effect=self._navigating(
+                    mock_page,
+                    [extracted("Page 1 text")],
+                    lands_on="https://www.linkedin.com/jobs/search/?keywords=python",
+                ),
+            ),
+            patch.object(
+                reader._pages,
+                "_extract_job_ids",
+                new_callable=AsyncMock,
+                return_value=["100", "200"],
+            ) as mock_ids,
+            patch.object(
+                reader._pages,
+                "_get_total_search_pages",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+        ):
+            result = await reader.search_jobs("python", max_pages=1, start=25)
+
+        assert result["job_ids"] == []
+        assert (
+            result["section_errors"]["search_results"]["error_type"]
+            == "pagination_stopped"
+        )
+        mock_ids.assert_not_awaited()
+        assert "pagination" not in result
+
+    async def test_a_resumed_search_past_its_last_result_is_complete(self, mock_page):
+        """Recommendations after a resume end the list; they are not a no-match.
+
+        The offset came from a call that did find results, so reporting that
+        nothing matches the keywords would contradict it.
+        """
+        reader = _reader(mock_page)
+        recommendations = extracted(
+            "Jobs you may be interested in\nMLOps Engineer (H/F/X)"
+        )
+        with (
+            patch.object(
+                reader._pages,
+                "_extract_search_page",
+                side_effect=self._navigating(mock_page, [recommendations]),
+            ),
+            patch.object(
+                reader._pages,
+                "_extract_job_ids",
+                new_callable=AsyncMock,
+                return_value=["4458422026"],
+            ) as mock_ids,
+            patch.object(
+                reader._pages,
+                "_get_total_search_pages",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+        ):
+            result = await reader.search_jobs("python", max_pages=3, start=40)
+
+        assert result["job_ids"] == []
+        assert "section_errors" not in result
+        mock_ids.assert_not_awaited()
+        assert result["pagination"] == {
+            "pages_fetched": 1,
+            "next_offset": 40,
+            "reason": "complete",
+        }
 
     async def test_references_keep_all_jobs_beyond_the_per_section_cap(self, mock_page):
         reader = _reader(mock_page)
@@ -875,13 +1220,16 @@ class TestSearchJobs:
         error = result["section_errors"]["search_results"]
         assert error["error_type"] == "filters_dropped"
         assert "location" in error["error_message"]
+        # A warning about the results kept, not a failure: the search still
+        # says why it stopped.
+        assert result["pagination"]["reason"] == "max_pages"
 
     @pytest.mark.parametrize(
         "lands_on,expected_dropped",
         [
             (None, False),
             (
-                "https://www.linkedin.com/jobs/search/?keywords=python&f_EA=true",
+                "https://www.linkedin.com/jobs/search/?keywords=python&f_AL=true",
                 True,
             ),
         ],
@@ -920,21 +1268,21 @@ class TestSearchJobs:
         ):
             result = await reader.search_jobs(
                 "python",
-                job_type="x&f_EA=true",
+                job_type="x&f_AL=true",
                 easy_apply=True,
                 max_pages=1,
             )
 
         assert result["url"] == (
             "https://www.linkedin.com/jobs/search/"
-            "?keywords=python&f_JT=x%26f_EA%3Dtrue&f_EA=true"
+            "?keywords=python&f_JT=x%26f_AL%3Dtrue&f_AL=true"
         )
         assert result["job_ids"] == ["901"]
         if expected_dropped:
             error = result["section_errors"]["search_results"]
             assert error["error_type"] == "filters_dropped"
             assert "f_JT" in error["error_message"]
-            assert "did not keep f_EA" not in error["error_message"]
+            assert "did not keep f_AL" not in error["error_message"]
         else:
             assert "section_errors" not in result
 
@@ -989,6 +1337,8 @@ class TestSearchJobs:
         message = result["section_errors"]["search_results"]["error_message"]
         assert "location" in message
         assert RATE_LIMITED_SECTION_TEXT in message
+        # Page one was kept, and the list still ends on a failure.
+        assert "pagination" not in result
 
     async def test_a_search_answered_for_something_else_stops_the_loop(self, mock_page):
         """The route can be right and the offset right while the query is gone.
@@ -1231,6 +1581,7 @@ class TestSearchJobs:
             result["section_errors"]["search_results"]["error_type"]
             == "pagination_stopped"
         )
+        assert "pagination" not in result
 
     async def test_no_new_id_page_can_upgrade_duplicate_metadata(self, mock_page):
         """The stopping page still contributes richer duplicate metadata."""
@@ -1314,6 +1665,11 @@ class TestSearchJobs:
                 },
             ]
         }
+        assert result["pagination"] == {
+            "pages_fetched": 2,
+            "next_offset": 4,
+            "reason": "no_new_ids",
+        }
 
     async def test_stops_once_past_the_advertised_results(self, mock_page):
         """Stop when the offset passes the last result LinkedIn advertises.
@@ -1357,6 +1713,11 @@ class TestSearchJobs:
         assert mock_extract.await_count == 1
         assert mock_total_pages.await_count == 1
         assert result["job_ids"] == [str(i) for i in range(25)]
+        assert result["pagination"] == {
+            "pages_fetched": 1,
+            "next_offset": 25,
+            "reason": "complete",
+        }
 
     async def test_the_scroll_budget_is_spent_and_not_divided(self, mock_page):
         """Asking for more pages must not shorten the first one.
@@ -1542,6 +1903,11 @@ class TestSearchJobs:
         # Seven pages end at 142.9s; an eighth would need 163.6s.
         assert len(seen) == 7
         assert result["job_ids"] == [jid for page in pages[:7] for jid in page]
+        assert result["pagination"] == {
+            "pages_fetched": 7,
+            "next_offset": 70,
+            "reason": "time_budget",
+        }
 
     async def test_the_next_navigation_delay_is_part_of_the_prediction(self, mock_page):
         """The guard budgets the delay before a page, not just the page.
@@ -1687,6 +2053,11 @@ class TestSearchJobs:
 
         assert result["job_ids"] == []
         assert mock_extract.await_count == 0
+        assert result["pagination"] == {
+            "pages_fetched": 0,
+            "next_offset": 0,
+            "reason": "max_pages",
+        }
 
     async def test_single_page(self, mock_page):
         """max_pages=1 should only visit one page; filters appear in URL."""
@@ -1729,7 +2100,8 @@ class TestSearchJobs:
         assert "location=Remote" in result["url"]
         assert "f_TPR=r604800" in result["url"]
         assert "f_WT=2" in result["url"]
-        assert "f_EA=true" in result["url"]
+        assert "f_AL=true" in result["url"]
+        assert "f_EA" not in result["url"]
         assert mock_extract.await_count == 1
 
     async def test_page_texts_joined_with_separator(self, mock_page):
@@ -1802,6 +2174,11 @@ class TestSearchJobs:
         assert result["sections"] == {}
         # Empty text should skip ID extraction to avoid stale DOM
         mock_ids.assert_not_awaited()
+        assert result["pagination"] == {
+            "pages_fetched": 1,
+            "next_offset": 0,
+            "reason": "complete",
+        }
 
     async def test_empty_redesign_page_reports_dropped_keywords(self, mock_page):
         """An empty destination must still prove it answered the question.
@@ -2023,6 +2400,98 @@ class TestSearchJobs:
         assert "founder's associate" in error["error_message"]
         mock_ids.assert_not_awaited()
         assert mock_extract.await_count == 1
+        assert result["pagination"] == {
+            "pages_fetched": 1,
+            "next_offset": 0,
+            "reason": "complete",
+        }
+
+    _NOTICE = (
+        "We found more results related to your search that may not be exact "
+        "matches, but could still be a great fit."
+    )
+
+    async def _search_redesigned(self, mock_page, organic):
+        """One redesigned page holding the notice, with `organic` above it.
+
+        `organic` is what the DOM read answers, or an exception it raises.
+        """
+        reader = _reader(mock_page)
+        page = extracted(
+            f"99+ results\nParis (80 km)\nTransformation Success Engineer\n"
+            f"Promoted\n{self._NOTICE}\nData Engineer - F/H"
+        )
+        count_kwargs = (
+            {"side_effect": organic}
+            if isinstance(organic, Exception)
+            else {"return_value": organic}
+        )
+        with (
+            patch.object(
+                reader._pages,
+                "_extract_search_page",
+                side_effect=self._navigating(mock_page, [page] * 2),
+            ) as mock_extract,
+            patch.object(
+                reader._pages,
+                "_count_organic_before_notice",
+                new_callable=AsyncMock,
+                **count_kwargs,
+            ) as mock_count,
+            patch.object(
+                reader._pages,
+                "_extract_job_ids",
+                new_callable=AsyncMock,
+                return_value=["4458422026", "4458003726"],
+            ) as mock_ids,
+            patch.object(
+                reader._pages,
+                "_get_total_search_pages",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                "linkedin_mcp_server.linkedin.jobs.asyncio.sleep",
+                new_callable=AsyncMock,
+            ),
+        ):
+            result = await reader.search_jobs("qzxvwk plorbnaut", max_pages=1)
+        mock_count.assert_awaited_with(self._NOTICE, "Promoted")
+        return result, mock_extract, mock_ids
+
+    async def test_nothing_but_ads_above_the_notice_is_no_match(self, mock_page):
+        """The redesigned search's answer to a query matching nothing.
+
+        It has no no-match page: the promoted cards, the notice, then a page
+        of unrelated postings under "99+ results". Read as a result page, they
+        came back as `job_ids` with nothing to say they were not matches.
+        """
+        result, mock_extract, mock_ids = await self._search_redesigned(mock_page, 0)
+
+        assert result["job_ids"] == []
+        assert result["sections"] == {}
+        error = result["section_errors"]["search_results"]
+        assert error["error_type"] == "no_matching_jobs"
+        assert "qzxvwk plorbnaut" in error["error_message"]
+        mock_ids.assert_not_awaited()
+        assert mock_extract.await_count == 1
+
+    async def test_matches_above_the_notice_keep_the_page(self, mock_page):
+        """The notice also ends a short list of real matches."""
+        result, _, mock_ids = await self._search_redesigned(mock_page, 24)
+
+        assert result["job_ids"] == ["4458422026", "4458003726"]
+        assert "section_errors" not in result
+        mock_ids.assert_awaited()
+
+    async def test_a_failed_read_above_the_notice_keeps_the_page(self, mock_page):
+        """Zero would discard real matches, so a failed read is not zero."""
+        result, _, _ = await self._search_redesigned(
+            mock_page, TypeError("Organic results read returned str")
+        )
+
+        assert result["job_ids"] == ["4458422026", "4458003726"]
+        assert "section_errors" not in result
 
     async def test_recommendations_after_real_results_end_the_list(self, mock_page):
         """Past a page of matches, the substitute page is just the end.
@@ -2067,6 +2536,11 @@ class TestSearchJobs:
         assert "section_errors" not in result
         assert mock_ids.await_count == 1
         assert mock_extract.await_count == 2
+        assert result["pagination"] == {
+            "pages_fetched": 2,
+            "next_offset": 1,
+            "reason": "complete",
+        }
 
     async def test_discarded_recommendations_do_not_warn_about_filters(self, mock_page):
         """A dropped filter on the discarded substitute page changes no result."""
@@ -2577,6 +3051,7 @@ class TestSearchJobs:
         assert "search_results" not in result["sections"]
         assert "references" not in result
         assert "search_results" in result["section_errors"]
+        assert "pagination" not in result
 
     async def test_rate_limited_skips_ids_and_text(self, mock_page):
         """Rate-limited pages should yield no IDs or text."""
@@ -2611,6 +3086,7 @@ class TestSearchJobs:
         assert result["sections"] == {}
         assert result["section_errors"]["search_results"]["error_type"] == "rate_limit"
         mock_ids.assert_not_awaited()
+        assert "pagination" not in result
 
     async def test_rate_limit_wins_over_an_unexpected_landing(self, mock_page):
         """The specific diagnosis survives a simultaneous route failure."""
@@ -3535,3 +4011,211 @@ class TestGetSavedJobs:
             },
             {"kind": "job", "url": "/jobs/view/200/", "text": "Two"},
         ]
+
+
+class TestDismissJob:
+    """dismiss_job, over a stubbed posting and search page reader."""
+
+    URL = (
+        "https://www.linkedin.com/jobs/search/"
+        "?keywords=Applied+AI+Engineer+Acme&geoId=92000000"
+    )
+
+    @staticmethod
+    def _stub(reader, outcome, *listed, posting=("Applied AI Engineer", "Acme")):
+        title = patch.object(
+            reader._pages,
+            "read_posting_title",
+            new_callable=AsyncMock,
+            return_value=posting,
+        )
+        act = patch.object(
+            reader._pages,
+            "dismiss_search_card",
+            new_callable=AsyncMock,
+            return_value=(outcome, 25),
+        )
+        read = patch.object(
+            reader._pages,
+            "search_lists_job",
+            new_callable=AsyncMock,
+            side_effect=list(listed),
+        )
+        sleep = patch(
+            "linkedin_mcp_server.linkedin.jobs.asyncio.sleep", new_callable=AsyncMock
+        )
+        return title, act, read, sleep
+
+    async def test_dismisses_from_a_worldwide_search_for_the_posting_and_rechecks(
+        self, mock_page
+    ):
+        reader = _reader(mock_page)
+        title, act, read, sleep = self._stub(reader, "dismissed", False)
+        with title as titling, act as acting, read as reading, sleep:
+            result = await reader.dismiss_job("/jobs/view/4400000201/")
+
+        titling.assert_awaited_once_with("4400000201")
+        acting.assert_awaited_once_with(self.URL, "4400000201")
+        reading.assert_awaited_once_with(self.URL, "4400000201", 24)
+        assert result == {
+            "url": self.URL,
+            "job_id": "4400000201",
+            "keywords": "Applied AI Engineer Acme",
+            "dismissed": True,
+            "already_dismissed": False,
+        }
+
+    async def test_a_card_already_in_its_undo_state_is_already_dismissed(
+        self, mock_page
+    ):
+        reader = _reader(mock_page)
+        title, act, read, sleep = self._stub(reader, "already_dismissed")
+        with title, act, read as reading, sleep:
+            result = await reader.dismiss_job("123")
+
+        reading.assert_not_awaited()
+        assert result["already_dismissed"] is True
+
+    async def test_a_job_back_after_a_reload_is_an_error(self, mock_page):
+        reader = _reader(mock_page)
+        title, act, read, sleep = self._stub(reader, "dismissed", True)
+        with title, act, read, sleep:
+            with pytest.raises(LinkedInOperationError, match="back in the search"):
+                await reader.dismiss_job("123")
+
+    async def test_an_absent_job_names_the_search_it_ran(self, mock_page):
+        reader = _reader(mock_page)
+        title, act, read, sleep = self._stub(
+            reader, "absent", posting=("Backend Engineer", "Globex")
+        )
+        with title, act, read, sleep:
+            with pytest.raises(LinkedInOperationError) as raised:
+                await reader.dismiss_job("4400000202")
+
+        message = str(raised.value)
+        assert "worldwide search for 'Backend Engineer Globex'" in message
+        assert "already dismissed" in message
+        assert "first page" in message
+
+    @pytest.mark.parametrize(
+        ("outcome", "message"),
+        [
+            ("no_button", "dismiss button could not be found"),
+            ("not_dismissed", "did not change"),
+        ],
+    )
+    async def test_a_dismissal_that_did_not_happen_is_an_error(
+        self, mock_page, outcome, message
+    ):
+        reader = _reader(mock_page)
+        title, act, read, sleep = self._stub(reader, outcome)
+        with title, act, read as reading, sleep:
+            with pytest.raises(LinkedInOperationError, match=message):
+                await reader.dismiss_job("123")
+
+        reading.assert_not_awaited()
+
+    async def test_an_unreadable_posting_stops_before_any_search(self, mock_page):
+        reader = _reader(mock_page)
+        title, act, read, sleep = self._stub(reader, "dismissed", False)
+        with title as titling, act as acting, read, sleep:
+            titling.side_effect = LinkedInOperationError("never named")
+            with pytest.raises(LinkedInOperationError, match="never named"):
+                await reader.dismiss_job("123")
+
+        acting.assert_not_awaited()
+
+
+class TestSaveJob:
+    """save_job, over a stubbed posting reader."""
+
+    URL = "https://www.linkedin.com/jobs/view/4400000201/"
+
+    @staticmethod
+    def _stub(reader, *states, turned=True):
+        read = patch.object(
+            reader._pages,
+            "read_save_control",
+            new_callable=AsyncMock,
+            side_effect=list(states),
+        )
+        click = patch.object(
+            reader._pages,
+            "click_save_control",
+            new_callable=AsyncMock,
+            return_value=turned,
+        )
+        sleep = patch(
+            "linkedin_mcp_server.linkedin.jobs.asyncio.sleep", new_callable=AsyncMock
+        )
+        return read, click, sleep
+
+    async def test_saves_from_the_posting_and_rechecks_after_a_reload(self, mock_page):
+        reader = _reader(mock_page)
+        read, click, sleep = self._stub(reader, "unsaved", "saved")
+        with read as reading, click as clicking, sleep:
+            result = await reader.save_job("/jobs/view/4400000201/")
+
+        assert reading.await_count == 2
+        reading.assert_awaited_with("4400000201", JOB_SAVE_EN_US)
+        clicking.assert_awaited_once_with(JOB_SAVE_EN_US)
+        assert result == {
+            "url": self.URL,
+            "job_id": "4400000201",
+            "saved": True,
+            "already_saved": False,
+        }
+
+    async def test_a_saved_posting_is_left_alone(self, mock_page):
+        reader = _reader(mock_page)
+        read, click, sleep = self._stub(reader, "saved")
+        with read as reading, click as clicking, sleep:
+            result = await reader.save_job("4400000201")
+
+        reading.assert_awaited_once()
+        clicking.assert_not_awaited()
+        assert result == {
+            "url": self.URL,
+            "job_id": "4400000201",
+            "saved": True,
+            "already_saved": True,
+        }
+
+    async def test_a_control_that_did_not_turn_is_an_error(self, mock_page):
+        reader = _reader(mock_page)
+        read, click, sleep = self._stub(reader, "unsaved", turned=False)
+        with read as reading, click, sleep:
+            with pytest.raises(LinkedInOperationError, match="did not turn to Saved"):
+                await reader.save_job("123")
+
+        reading.assert_awaited_once()
+
+    @pytest.mark.parametrize("after", ["unsaved", "absent", "ambiguous"])
+    async def test_a_save_the_reload_does_not_show_is_an_error(self, mock_page, after):
+        reader = _reader(mock_page)
+        read, click, sleep = self._stub(reader, "unsaved", after)
+        with read, click, sleep:
+            with pytest.raises(LinkedInOperationError, match="after a reload"):
+                await reader.save_job("123")
+
+    @pytest.mark.parametrize(
+        ("state", "message"),
+        [
+            ("applied", "has been applied to"),
+            ("closed", "no longer accepts applications"),
+            ("ambiguous", "more than one Save control"),
+            ("absent", "shows no Save control"),
+            ("unreadable_language", "not in English"),
+        ],
+    )
+    async def test_a_posting_without_a_lone_save_control_is_an_error(
+        self, mock_page, state, message
+    ):
+        reader = _reader(mock_page)
+        read, click, sleep = self._stub(reader, state)
+        with read, click as clicking, sleep:
+            with pytest.raises(LinkedInOperationError, match=message) as raised:
+                await reader.save_job("123")
+
+        clicking.assert_not_awaited()
+        assert "123" in str(raised.value)

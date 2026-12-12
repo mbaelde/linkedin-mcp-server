@@ -43,6 +43,7 @@ from linkedin_mcp_server.process_tree import (
 )
 
 from .exceptions import NetworkError, ProxyConnectionError
+from .throttle import unwatch_responses, watch_responses
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +141,7 @@ class BrowserManager:
         self._containment: WindowsJob | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
+        self._page_crashed = False
         self._is_authenticated = False
         #: Set when a headed launch was attempted and refused, which is the only
         #: reliable way to learn that this machine has nowhere to put a window.
@@ -569,6 +571,16 @@ class BrowserManager:
                 self._page = await open_hidden_page(self._context, startup)
             else:
                 self._page = startup
+            # A renderer crash (such as an OOM kill) leaves the page open
+            # and the browser connected, and every later call on the page
+            # fails. Only this event says so; see ``page_crashed``.
+            self._page_crashed = False
+            self._page.on("crash", self._note_page_crash)
+
+            # Before anything navigates: a status nobody was listening for is
+            # gone, and the first navigation is the one that most often
+            # arrives throttled.
+            watch_responses(self._page)
 
             logger.info("Browser context and page ready")
 
@@ -577,8 +589,9 @@ class BrowserManager:
             # detached browser. This is idempotent with the two launch checkpoints
             # above and must run before cleanup can make ancestry disappear. A
             # cancel arriving meanwhile is held like one during the close below,
-            # and this handler raises anyway once the profile is settled.
-            await self._remember_detached_groups()
+            # and is raised as a cancel once the profile is settled, never as
+            # the launch failure it interrupted.
+            registration_cancelled = await self._remember_detached_groups()
             # BaseException so a cancelled launch is cleaned up too: Chromium may
             # already be running, and leaving it would hold the profile.
             #
@@ -590,7 +603,7 @@ class BrowserManager:
             # real (a tool timeout racing server shutdown), and a second one
             # landing on the shield would discard the very result that decides
             # whether the profile may be handed on.
-            closed, _ = await await_deferring_cancels(self.close())
+            closed, close_cancelled = await await_deferring_cancels(self.close())
             # The same field ``__aexit__`` writes, because this is the same
             # answer and there is no exit to write it: a failing ``start()``
             # means ``__aenter__`` raised, and Python then never calls
@@ -602,6 +615,8 @@ class BrowserManager:
             # skipped the guardian release and left the retired session in
             # quarantine for the life of the process.
             self._close_confirmed = closed
+            if registration_cancelled or close_cancelled:
+                raise asyncio.CancelledError from e
             if isinstance(e, BrowserDowngradeError):
                 # Through untouched, and ahead of the shutdown check rather than
                 # after it. Both wrappings below carry a recovery that would
@@ -797,6 +812,67 @@ class BrowserManager:
         return self._page
 
     @property
+    def page_crashed(self) -> bool:
+        """Whether the renderer behind :attr:`page` crashed in this launch.
+
+        ``page.is_closed()`` stays false after a crash and the browser stays
+        connected, so neither can say it happened.
+        """
+        return self._page_crashed
+
+    def _note_page_crash(self, page: Page) -> None:
+        if page is not self._page:
+            return
+        self._page_crashed = True
+        logger.warning("The browser page crashed; the next tool call shuts it down")
+
+    async def renew_page(self) -> bool:
+        """Replace :attr:`page` with a fresh tab and close the old one.
+
+        A tab keeps its renderer process for as long as it lives, and a
+        renderer gives little of what a LinkedIn page took back to the system
+        when the tab navigates on. Measured in the server's own image against
+        a page that loads 300 list rows: one tab reading it six times held
+        490 to 725 MB of renderer memory between reads, while a tab replaced
+        after each read held 175 MB. In a long-running server that stays busy,
+        the idle close never comes, and the container's memory limit did. A
+        new tab gets a new renderer and the old one exits with its tab.
+
+        The new tab exists before the old one closes, because a context left
+        with no page may take Chromium down with it. Returns whether the old
+        tab was closed; when it would not close in time it is left to the
+        browser's own teardown, and the new tab is used regardless, since a
+        renderer too busy to close is the one no call should land on again.
+
+        A windowless browser keeps its tab. Its page is a hidden target that
+        takes a browser-level session to create, and nothing here could close
+        that session or a target that failed to attach.
+        """
+        if self._context is None or self._page is None or self._windowless:
+            return False
+        old = self._page
+        # The new tab is adopted before *old* is closed: a close that hangs is
+        # cut short by the caller's timeout, and by then no later call may
+        # still be pointed at the tab that would not close.
+        self._page = await self._context.new_page()
+        self._page_crashed = False
+        self._page.on("crash", self._note_page_crash)
+        watch_responses(self._page)
+        unwatch_responses(old)
+        try:
+            await asyncio.wait_for(old.close(), timeout=_CLEANUP_TIMEOUT_SECONDS)
+        except TimeoutError:
+            logger.warning(
+                "The previous tab did not close within %ss; using a new one",
+                _CLEANUP_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning("Could not close the previous tab: %s", exc)
+        else:
+            return True
+        return False
+
+    @property
     def context(self) -> BrowserContext:
         if not self._context:
             raise RuntimeError("Browser context not initialized.")
@@ -832,9 +908,56 @@ class BrowserManager:
         domain, but Chromium's internal store uses ``.linkedin.com``.
         """
         domain = cookie.get("domain", "")
-        if domain in (".www.linkedin.com", "www.linkedin.com"):
+        if isinstance(domain, str) and domain.lstrip(".").lower() == "www.linkedin.com":
             cookie = {**cookie, "domain": ".linkedin.com"}
         return cookie
+
+    @staticmethod
+    def _is_linkedin_cookie(cookie: Any) -> bool:
+        if not isinstance(cookie, dict):
+            return False
+        domain = cookie.get("domain")
+        if not isinstance(domain, str):
+            return False
+        domain = domain.lstrip(".").lower()
+        return domain == "linkedin.com" or domain.endswith(".linkedin.com")
+
+    @classmethod
+    def _portable_linkedin_cookies(
+        cls,
+        all_cookies: list[Any],
+        allowed_names: frozenset[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Normalize and deduplicate cookies safe for portable persistence."""
+        cookies_by_identity: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for raw_cookie in all_cookies:
+            if not cls._is_linkedin_cookie(raw_cookie):
+                continue
+            cookie = cls._normalize_cookie_domain(raw_cookie)
+            name = cookie.get("name")
+            if allowed_names is not None and name not in allowed_names:
+                continue
+            value = cookie.get("value")
+            if name == "li_at" and (not isinstance(value, str) or not value.strip()):
+                continue
+            identity = (
+                name,
+                cookie.get("domain"),
+                cookie.get("path", "/"),
+                cookie.get("partitionKey"),
+                cookie.get("_crHasCrossSiteAncestor"),
+            )
+            cookies_by_identity[identity] = cookie
+        return list(cookies_by_identity.values())
+
+    @staticmethod
+    def _has_usable_li_at(cookies: list[dict[str, Any]]) -> bool:
+        return any(
+            cookie.get("name") == "li_at"
+            and isinstance(cookie.get("value"), str)
+            and bool(cookie["value"].strip())
+            for cookie in cookies
+        )
 
     async def export_cookies(self, cookie_path: str | Path | None = None) -> bool:
         """Export LinkedIn cookies to a portable JSON file."""
@@ -855,11 +978,13 @@ class BrowserManager:
             all_cookies = await asyncio.wait_for(
                 self._context.cookies(), timeout=_CLEANUP_TIMEOUT_SECONDS
             )
-            cookies = [
-                self._normalize_cookie_domain(c)
-                for c in all_cookies
-                if "linkedin.com" in c.get("domain", "")
-            ]
+            cookies = self._portable_linkedin_cookies(all_cookies)
+            if not self._has_usable_li_at(cookies):
+                logger.warning(
+                    "Cannot export cookies: LinkedIn session cookie li_at is missing "
+                    "or empty"
+                )
+                return False
             secure_mkdir(path.parent)
             harden_linkedin_tree(path.parent)
             secure_write_text(
@@ -985,16 +1110,13 @@ class BrowserManager:
                 preset_name
             )
 
-            cookies = [
-                self._normalize_cookie_domain(c)
-                for c in all_cookies
-                if "linkedin.com" in c.get("domain", "")
-                and c.get("name") in bridge_cookie_names
-            ]
-
-            has_li_at = any(c.get("name") == "li_at" for c in cookies)
+            cookies = self._portable_linkedin_cookies(
+                all_cookies,
+                allowed_names=bridge_cookie_names,
+            )
+            has_li_at = self._has_usable_li_at(cookies)
             if not has_li_at:
-                logger.warning("No li_at cookie found in %s", path)
+                logger.warning("No non-empty li_at cookie found in %s", path)
                 return False
 
             # A pre-import visit leaves anonymous JSESSIONID/bscookie/timezone on

@@ -6,12 +6,13 @@ from fastmcp.exceptions import ToolError
 from linkedin_mcp_server.core.exceptions import (
     NetworkError,
     ProfileNotFoundError,
+    InvalidAnswerError,
     InvalidReferenceError,
     ProxyConnectionError,
     RateLimitError,
     PageReadError,
 )
-from linkedin_mcp_server.error_handler import raise_tool_error
+from linkedin_mcp_server.error_handler import CodedToolError, raise_tool_error
 from linkedin_mcp_server.exceptions import (
     AuthenticationInProgressError,
     AuthMissingOnOwnerError,
@@ -288,6 +289,27 @@ def test_invalid_reference_skips_issue_diagnostics(monkeypatch):
     assert "Pass the /company/ slug." in str(raised.value)
 
 
+def test_a_refused_answer_reaches_the_caller_without_diagnostics(monkeypatch):
+    # The same reasoning as the reference above: an answer that does not fit
+    # the field it names is corrected in the caller's answers, not in the
+    # server, and the refusal already says which field refused it.
+    marker = "ISSUE-TEMPLATE-MARKER"
+    monkeypatch.setattr(
+        "linkedin_mcp_server.error_handler.build_issue_diagnostics",
+        lambda *args, **kwargs: marker,
+    )
+    monkeypatch.setattr(
+        "linkedin_mcp_server.error_handler.format_tool_error_with_diagnostics",
+        lambda message, diagnostics: f"{message}\n{diagnostics}",
+    )
+    refusal = "No option is labelled 'Maybe'. Field: Authorized? (radio)."
+
+    with pytest.raises(ToolError) as raised:
+        raise_tool_error(InvalidAnswerError(refusal))
+    assert str(raised.value) == refusal
+    assert marker not in str(raised.value)
+
+
 def test_unknown_exception_log_is_redacted(monkeypatch, caplog):
     """The catch-all log must not carry proxy credentials.
 
@@ -409,7 +431,7 @@ class TestAnAlreadyShapedToolErrorPassesThrough:
         while current is not None:
             chain.append(type(current))
             current = current.__cause__
-        assert chain == [ToolError, SessionExpiredError]
+        assert chain == [CodedToolError, SessionExpiredError]
 
     def test_the_second_pass_is_not_logged_as_an_unexpected_error(self, caplog):
         # The catch-all logs at ERROR as "Unexpected error". A failure a branch
@@ -466,7 +488,7 @@ class TestAnAlreadyShapedToolErrorPassesThrough:
 
         asyncio.run(drive())
 
-        assert seen["chain"] == [ToolError, SessionExpiredError]
+        assert seen["chain"] == [CodedToolError, SessionExpiredError]
 
     def test_a_shaped_error_carrying_a_credential_is_still_redacted(self, monkeypatch):
         # The pass-through must not become a way around redaction. Before this
